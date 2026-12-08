@@ -1,8 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 🆕 Create new issue
-    url: http://new-issue.go-admin.dev
-    about: The issue which is not created via http://new-issue.go-admin.dev will be closed immediately.
-  - name: 🆕 创建一个新 Issue
-    url: http://new-issue.go-admin.dev
-    about: 不是用 http://new-issue.go-admin.dev 创建的 issue 会被机器人自动关闭。
+  - name: 使用问题 / Usage questions
+    url: https://github.com/go-admin-team/go-admin/discussions
+    about: 使用和配置问题请到 Discussions；报告 Bug 请选上方模板。 Ask usage and setup questions in Discussions; use the bug report template above for defects.
