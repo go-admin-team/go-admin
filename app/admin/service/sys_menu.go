@@ -122,24 +122,44 @@ func (e *SysMenu) Insert(c *dto.SysMenuInsertReq) *SysMenu {
 }
 
 func (e *SysMenu) initPaths(tx *gorm.DB, menu *models.SysMenu) error {
-	var err error
+	if err := validateMenuParent(tx, menu.MenuId, menu.ParentId); err != nil {
+		return err
+	}
+
 	var data models.SysMenu
-	parentMenu := new(models.SysMenu)
 	if menu.ParentId != 0 {
-		err = tx.Model(&data).First(parentMenu, menu.ParentId).Error
-		if err != nil {
+		parentMenu := new(models.SysMenu)
+		if err := tx.Model(&data).First(parentMenu, menu.ParentId).Error; err != nil {
 			return err
 		}
 		if parentMenu.Paths == "" {
-			err = errors.New("父级paths异常，请尝试对当前节点父级菜单进行更新操作！")
-			return err
+			return errors.New("父级paths异常，请尝试对当前节点父级菜单进行更新操作！")
 		}
 		menu.Paths = parentMenu.Paths + "/" + pkg.IntToString(menu.MenuId)
 	} else {
 		menu.Paths = "/0/" + pkg.IntToString(menu.MenuId)
 	}
-	err = tx.Model(&data).Where("menu_id = ?", menu.MenuId).Update("paths", menu.Paths).Error
-	return err
+	return tx.Model(&data).Where("menu_id = ?", menu.MenuId).Update("paths", menu.Paths).Error
+}
+
+func validateMenuParent(tx *gorm.DB, menuID, parentID int) error {
+	visited := make(map[int]struct{})
+	for currentID := parentID; currentID != 0; {
+		if currentID == menuID {
+			return fmt.Errorf("menu parent cycle detected: menu %d", menuID)
+		}
+		if _, ok := visited[currentID]; ok {
+			return fmt.Errorf("menu parent cycle detected: menu %d", currentID)
+		}
+		visited[currentID] = struct{}{}
+
+		var parent models.SysMenu
+		if err := tx.First(&parent, currentID).Error; err != nil {
+			return err
+		}
+		currentID = parent.ParentId
+	}
+	return nil
 }
 
 // Update 修改SysMenu对象
@@ -165,6 +185,11 @@ func (e *SysMenu) Update(c *dto.SysMenuUpdateReq) *SysMenu {
 		return e
 	}
 	c.Generate(&model)
+	if err = validateMenuParent(tx, model.MenuId, model.ParentId); err != nil {
+		e.Log.Errorf("invalid menu parent: %s", err)
+		_ = e.AddError(err)
+		return e
+	}
 	model.SysApi = alist
 	db := tx.Model(&model).Session(&gorm.Session{FullSaveAssociations: true}).Debug().Save(&model)
 	if err = db.Error; err != nil {
@@ -356,23 +381,66 @@ func recursiveSetMenu(orm *gorm.DB, mIds []int, menus *[]models.SysMenu) error {
 	if len(mIds) == 0 || menus == nil {
 		return nil
 	}
-	var subMenus []models.SysMenu
-	err := orm.Where(fmt.Sprintf(" menu_type in ('%s', '%s', '%s') and menu_id in ?",
-		cModels.Directory, cModels.Menu, cModels.Button), mIds).Order("sort").Find(&subMenus).Error
-	if err != nil {
-		return err
+	visited := make(map[int]struct{})
+	parents := make(map[int]int)
+	for len(mIds) > 0 {
+		ids := make([]int, 0, len(mIds))
+		for _, id := range mIds {
+			if id == 0 {
+				continue
+			}
+			if _, ok := visited[id]; ok {
+				continue
+			}
+			visited[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			break
+		}
+
+		var subMenus []models.SysMenu
+		err := orm.Where(fmt.Sprintf(" menu_type in ('%s', '%s', '%s') and menu_id in ?",
+			cModels.Directory, cModels.Menu, cModels.Button), ids).Order("sort").Find(&subMenus).Error
+		if err != nil {
+			return err
+		}
+
+		nextIDs := make([]int, 0, len(subMenus))
+		for _, menu := range subMenus {
+			parents[menu.MenuId] = menu.ParentId
+			if menu.ParentId != 0 {
+				nextIDs = append(nextIDs, menu.ParentId)
+			}
+			if menu.MenuType != cModels.Button {
+				*menus = append(*menus, menu)
+			}
+		}
+		mIds = nextIDs
 	}
 
-	subIds := make([]int, 0)
-	for _, menu := range subMenus {
-		if menu.ParentId != 0 {
-			subIds = append(subIds, menu.ParentId)
+	done := make(map[int]struct{}, len(parents))
+	for start := range parents {
+		path := make([]int, 0)
+		positions := make(map[int]int)
+		for id := start; id != 0; id = parents[id] {
+			if _, ok := done[id]; ok {
+				break
+			}
+			if position, ok := positions[id]; ok {
+				return fmt.Errorf("menu parent cycle detected: %v", append(path[position:], id))
+			}
+			if _, ok := parents[id]; !ok {
+				break
+			}
+			positions[id] = len(path)
+			path = append(path, id)
 		}
-		if menu.MenuType != cModels.Button {
-			*menus = append(*menus, menu)
+		for _, id := range path {
+			done[id] = struct{}{}
 		}
 	}
-	return recursiveSetMenu(orm, subIds, menus)
+	return nil
 }
 
 // SetMenuRole 获取左侧菜单树使用
