@@ -30,7 +30,8 @@ var sqlitePragmas = [][2]string{
 }
 
 // sqliteDSN returns source with the defaults in sqlitePragmas added.
-// In-memory databases are returned untouched: WAL has no meaning there.
+// Leave in-memory and read-only databases alone: WAL is either unnecessary
+// or would require a write to change the journal mode.
 func sqliteDSN(source string) string {
 	if source == "" {
 		return source
@@ -45,7 +46,7 @@ func sqliteDSN(source string) string {
 		// Not something to rewrite blind; the driver will report it.
 		return source
 	}
-	if isMemoryDB(path, q) {
+	if isMemoryDB(path, q) || q.Get("mode") == "ro" {
 		return source
 	}
 	for _, p := range sqlitePragmas {

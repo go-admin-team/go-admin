@@ -3,6 +3,7 @@
 package database
 
 import (
+	"database/sql"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -73,6 +74,31 @@ func hammer(t *testing.T, dsn string) (failed int, firstErr error) {
 	}
 	wg.Wait()
 	return failed, firstErr
+}
+
+func TestSqliteReadOnly(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "readonly.db")
+	db, err := sql.Open("sqlite3", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE items (id INTEGER)"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := sql.Open("sqlite3", sqliteDSN("file:"+filepath.ToSlash(file)+"?mode=ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	var count int
+	if err := ro.QueryRow("SELECT COUNT(*) FROM items").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSqliteDefaultsPreventLocking(t *testing.T) {
