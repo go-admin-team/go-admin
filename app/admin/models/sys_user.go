@@ -25,6 +25,11 @@ type SysUser struct {
 	PostIds  []int    `json:"postIds" gorm:"-"`
 	RoleIds  []int    `json:"roleIds" gorm:"-"`
 	Dept     *SysDept `json:"dept"`
+	// TwoFactorEnabled can be read here but not written: this model is loaded
+	// and saved back whole in several places, and a copy read before the user
+	// enrolled would switch the second factor off again. The columns belong to
+	// common/twofactor, and the secret among them is not on this model at all.
+	TwoFactorEnabled bool `json:"twoFactorEnabled" gorm:"<-:false;comment:是否启用两步验证"`
 	models.ControlBy
 	models.ModelTime
 }

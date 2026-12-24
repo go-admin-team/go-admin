@@ -82,6 +82,14 @@ settings:
     # 会被负载均衡、监控和压测统计成成功）。
     rateLimit:
       inboundQPS: 200
+    # twoFactor 登录两步验证（TOTP）。
+    twoFactor:
+      # 用于加密 sys_user 中的验证器密钥，建议设置一个独立的随机字符串。
+      # 留空时由 settings.jwt.secret 派生。更换实际生效的那一个之后，已绑定的
+      # 验证器会失效：用户可用备用码登录，或由管理员在用户管理中解除后重新绑定。
+      secretKey: ""
+      # 验证器应用中显示的名称
+      issuer: go-admin
     # shutdown budgets, in seconds. The three are spent one after the other,
     # and their sum has to stay inside the stop grace period the orchestrator
     # allows - once it is up, SIGKILL arrives part-way through the cleanup

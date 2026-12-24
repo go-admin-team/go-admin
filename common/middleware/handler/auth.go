@@ -61,52 +61,73 @@ func IdentityHandler(c *gin.Context) interface{} {
 // @Accept  application/json
 // @Product application/json
 // @Param account body Login  true "account"
+// @Description 账号启用了两步验证，或其角色要求两步验证时，不返回 token，而是返回 {"code": 200, "data": {"challenge": "..."}}，见 /api/v1/login/verify
 // @Success 200 {string} string "{"code": 200, "expire": "2019-08-07T12:45:48+08:00", "token": ".eyJleHAiOjE1NjUxNTMxNDgsImlkIjoiYWRtaW4iLCJvcmlnX2lhdCI6MTU2NTE0OTU0OH0.-zvzHvbg0A" }"
 // @Router /api/v1/login [post]
+//
+// LoginHandler and LoginVerify in this package do the checking and leave their
+// outcome in the context. The rest is for a deployment that still mounts
+// jwtauth's LoginHandler on its own: an account with a second factor is refused
+// there rather than given a token that skipped the second step.
 func Authenticator(c *gin.Context) (interface{}, error) {
+	if v, ok := c.Get(outcomeKey); ok {
+		out := v.(outcome)
+		if out.err != nil {
+			return nil, out.err
+		}
+		return out.id.payload(), nil
+	}
+	id, err := passwordStep(c)
+	if err != nil {
+		return nil, err
+	}
+	if id.needsSecondStep() {
+		LoginLogToDB(c, "1", "登录失败，需要两步验证", id.user.Username)
+		return nil, jwt.ErrFailedAuthentication
+	}
+	LoginLogToDB(c, "2", "登录成功", id.user.Username)
+	return id.payload(), nil
+}
+
+// identity is an account whose password was accepted.
+type identity struct {
+	user SysUser
+	role SysRole
+}
+
+func (i identity) payload() map[string]interface{} {
+	return map[string]interface{}{"user": i.user, "role": i.role}
+}
+
+// passwordStep checks the captcha and the password. It writes the login log
+// for a failure; what to log for a success depends on what happens next.
+func passwordStep(c *gin.Context) (id identity, err error) {
 	log := api.GetRequestLogger(c)
 	db, err := pkg.GetOrm(c)
 	if err != nil {
 		log.Errorf("get db error, %s", err.Error())
 		response.Error(c, 500, err, "数据库连接获取失败")
-		return nil, jwt.ErrFailedAuthentication
+		return id, jwt.ErrFailedAuthentication
 	}
 
 	var loginVals Login
-	var status = "2"
-	var msg = "登录成功"
-	var username = ""
-	defer func() {
-		LoginLogToDB(c, status, msg, username)
-	}()
-
 	if err = c.ShouldBind(&loginVals); err != nil {
-		username = loginVals.Username
-		msg = "数据解析失败"
-		status = "1"
-
-		return nil, jwt.ErrMissingLoginValues
+		LoginLogToDB(c, "1", "数据解析失败", loginVals.Username)
+		return id, jwt.ErrMissingLoginValues
 	}
 	if config.ApplicationConfig.Mode != "dev" {
 		if !captcha.Verify(loginVals.UUID, loginVals.Code, true) {
-			username = loginVals.Username
-			msg = "验证码错误"
-			status = "1"
-
-			return nil, jwt.ErrInvalidVerificationode
+			LoginLogToDB(c, "1", "验证码错误", loginVals.Username)
+			return id, jwt.ErrInvalidVerificationode
 		}
 	}
-	sysUser, role, e := loginVals.GetUser(db)
-	if e == nil {
-		username = loginVals.Username
-
-		return map[string]interface{}{"user": sysUser, "role": role}, nil
-	} else {
-		msg = "登录失败"
-		status = "1"
+	id.user, id.role, err = loginVals.GetUser(db)
+	if err != nil {
+		LoginLogToDB(c, "1", "登录失败", "")
 		log.Warnf("%s login failed!", loginVals.Username)
+		return identity{}, jwt.ErrFailedAuthentication
 	}
-	return nil, jwt.ErrFailedAuthentication
+	return id, nil
 }
 
 // LoginLogToDB Write log to database

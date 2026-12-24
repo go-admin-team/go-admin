@@ -23,6 +23,8 @@ type SysUser struct {
 	DeptIds  []int  `json:"deptIds" gorm:"-"`
 	PostIds  []int  `json:"postIds" gorm:"-"`
 	RoleIds  []int  `json:"roleIds" gorm:"-"`
+	// TwoFactorEnabled is written through common/twofactor only.
+	TwoFactorEnabled bool `json:"twoFactorEnabled" gorm:"<-:false;comment:是否启用两步验证"`
 	//Dept     *SysDept `json:"dept"`
 	models.ControlBy
 	models.ModelTime
