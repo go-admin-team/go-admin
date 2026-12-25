@@ -21,6 +21,7 @@ import (
 	"gorm.io/gorm"
 
 	"go-admin/app/admin/models"
+	"go-admin/app/admin/service"
 	"go-admin/common/twofactor"
 )
 
@@ -34,7 +35,7 @@ func setupTwoFactorDB(t *testing.T) (*gorm.DB, models.SysUser) {
 	t.Cleanup(func() { config.JwtConfig.Secret = previous })
 
 	db, _ := setupPrivescDB(t)
-	if err := db.AutoMigrate(&models.SysRole{}, &twofactor.BackupCode{}); err != nil {
+	if err := db.AutoMigrate(&models.SysRole{}, &twofactor.BackupCode{}, &twofactor.Challenge{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, field := range []string{"Secret", "LastStep", "Fails", "FailsUntil"} {
@@ -120,14 +121,25 @@ func TestTwoFactorFromTheProfilePage(t *testing.T) {
 		t.Error("a secret was handed out without the password")
 	}
 	a := callTwoFactor(t, db, alice.UserId, api.Setup, map[string]interface{}{"password": twoFactorPassword})
-	var setup struct{ Secret, URI string }
-	if err := json.Unmarshal(a.Data, &setup); err != nil || setup.Secret == "" {
+	var setup struct {
+		Secret, URI, Challenge string
+		ExpiresIn              int
+	}
+	if err := json.Unmarshal(a.Data, &setup); err != nil || setup.Secret == "" || setup.Challenge == "" || setup.ExpiresIn != 300 {
 		t.Fatalf("setup answered %+v: %v", a, err)
 	}
 	if s := status(); s.Enabled {
 		t.Error("on before a code confirmed it")
 	}
-	a = callTwoFactor(t, db, alice.UserId, api.Enable, map[string]interface{}{"code": phoneCode(t, setup.Secret, -1)})
+	confirm := map[string]interface{}{"challenge": setup.Challenge, "code": phoneCode(t, setup.Secret, -1)}
+	if a := callTwoFactor(t, db, alice.UserId+1, api.Enable, confirm); a.Code != http.StatusGone {
+		t.Errorf("another user's enrolment was answered %+v", a)
+	}
+	a = callTwoFactor(t, db, alice.UserId, api.Enable, map[string]interface{}{"code": confirm["code"]})
+	if a.Code == 200 || status().Enabled {
+		t.Errorf("a code was enough without the enrolment it belongs to: %+v", a)
+	}
+	a = callTwoFactor(t, db, alice.UserId, api.Enable, confirm)
 	if a.Code != 200 {
 		t.Fatalf("enable answered %+v", a)
 	}
@@ -149,17 +161,46 @@ func TestTwoFactorFromTheProfilePage(t *testing.T) {
 	}
 }
 
+func TestAnExpiredEnrolmentHasToStartAgain(t *testing.T) {
+	db, alice := setupTwoFactorDB(t)
+	a := callTwoFactor(t, db, alice.UserId, SysUserTwoFactor{}.Setup, map[string]interface{}{"password": twoFactorPassword})
+	var setup struct{ Secret, Challenge string }
+	if err := json.Unmarshal(a.Data, &setup); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&twofactor.Challenge{}).Where("1 = 1").Update("expires_at", 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	a = callTwoFactor(t, db, alice.UserId, SysUserTwoFactor{}.Enable,
+		map[string]interface{}{"challenge": setup.Challenge, "code": phoneCode(t, setup.Secret, 0)})
+	if a.Code != http.StatusGone || a.Msg != service.ErrTwoFactorSetupExpired.Error() {
+		t.Errorf("answered %+v", a)
+	}
+}
+
 func TestResetTwoFactor(t *testing.T) {
 	db, alice := setupTwoFactorDB(t)
 	store, err := twofactor.NewStore(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, _, err := store.Setup(alice.UserId, alice.Username)
+	token, err := store.Issue(alice.UserId, twofactor.PurposeSetup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Enable(alice.UserId, phoneCode(t, secret, 0)); err != nil {
+	find := func() twofactor.Challenge {
+		t.Helper()
+		ch, err := store.Find(token, twofactor.PurposeSetup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ch
+	}
+	secret, _, err := store.Enroll(find(), alice.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Enable(find(), phoneCode(t, secret, 0)); err != nil {
 		t.Fatal(err)
 	}
 	enabled := func() bool {
@@ -191,5 +232,20 @@ func TestResetTwoFactor(t *testing.T) {
 	}
 	if a := callTwoFactor(t, db, alice.UserId+1, reset, body); a.Code == 200 {
 		t.Errorf("reset what was not on: %+v", a)
+	}
+}
+
+// The front end offers the settings only where getinfo names the feature.
+func TestGetInfoNamesTwoFactor(t *testing.T) {
+	db, alice := setupTwoFactorDB(t)
+	a := callTwoFactor(t, db, alice.UserId, SysUser{}.GetInfo, nil)
+	var info struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(a.Data, &info); err != nil {
+		t.Fatal(err)
+	}
+	if a.Code != 200 || len(info.Capabilities) != 1 || info.Capabilities[0] != "twoFactor" {
+		t.Fatalf("got %+v, capabilities %v", a.Code, info.Capabilities)
 	}
 }

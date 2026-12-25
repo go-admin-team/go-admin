@@ -12,7 +12,8 @@ type SysRole struct {
 	Remark    string `json:"remark" gorm:"size:255;"`                //备注
 	Admin     bool   `json:"admin" gorm:"size:4;"`
 	DataScope string `json:"dataScope" gorm:"size:128;"`
-	// TwoFactorRequired 该角色的用户登录时必须完成两步验证
+	// TwoFactorRequired 该角色的用户登录时必须完成两步验证。下次登录时生效；
+	// 已签发的 token 在过期前仍然有效
 	TwoFactorRequired bool       `json:"twoFactorRequired" gorm:"comment:是否强制两步验证"`
 	Params            string     `json:"params" gorm:"-"`
 	MenuIds           []int      `json:"menuIds" gorm:"-"`

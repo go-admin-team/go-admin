@@ -21,9 +21,19 @@ type TwoFactorSetupResp struct {
 	Secret string `json:"secret"`
 	// URI 是二维码的内容
 	URI string `json:"uri"`
+	// Challenge 需与验证码一起提交给 /user/two-factor/enable，只有发起绑定的一方才能完成绑定
+	Challenge string `json:"challenge"`
+	// ExpiresIn 是 Challenge 的有效期（秒）
+	ExpiresIn int `json:"expiresIn"`
 }
 
-// TwoFactorCodeReq 验证器上的 6 位数字；停用时也可以是备用码
+// TwoFactorEnableReq 用验证器上的 6 位数字确认绑定
+type TwoFactorEnableReq struct {
+	Challenge string `json:"challenge" binding:"required"`
+	Code      string `json:"code" binding:"required"`
+}
+
+// TwoFactorCodeReq 验证器上的 6 位数字或备用码
 type TwoFactorCodeReq struct {
 	Code string `json:"code" binding:"required"`
 }

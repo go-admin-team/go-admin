@@ -68,7 +68,7 @@ func LoginHandler(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 			return
 		}
 
-		challenge, err := twofactor.IssueChallenge(id.user.UserId)
+		challenge, err := issueChallenge(c, id.user.UserId)
 		if err != nil {
 			api.GetRequestLogger(c).Errorf("issue two-factor challenge: %s", err)
 			LoginLogToDB(c, "1", "密码验证通过，两步验证发起失败", id.user.Username)
@@ -83,6 +83,18 @@ func LoginHandler(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 			ExpiresIn:     int(twofactor.ChallengeTTL / time.Second),
 		}, "请完成两步验证")
 	}
+}
+
+func issueChallenge(c *gin.Context, userID int) (string, error) {
+	db, err := pkg.GetOrm(c)
+	if err != nil {
+		return "", err
+	}
+	store, err := twofactor.NewStore(db)
+	if err != nil {
+		return "", err
+	}
+	return store.Issue(userID, twofactor.PurposeLogin)
 }
 
 // LoginEnrollReq 登录过程中绑定验证器
@@ -109,7 +121,7 @@ func LoginEnroll(c *gin.Context) {
 	if !ok {
 		return
 	}
-	secret, uri, err := s.store.Setup(s.id.user.UserId, s.id.user.Username)
+	secret, uri, err := s.store.Enroll(s.challenge, s.id.user.Username)
 	if err != nil {
 		s.refuse(c, err)
 		return
@@ -147,7 +159,7 @@ func LoginVerify(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 
 		msg := "登录成功"
 		if s.id.user.TwoFactorEnabled {
-			method, err := s.store.Verify(s.id.user.UserId, req.Code)
+			method, err := s.store.Redeem(s.challenge, req.Code)
 			if err != nil {
 				s.refuse(c, err)
 				return
@@ -156,7 +168,7 @@ func LoginVerify(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 				msg = "登录成功，使用备用码"
 			}
 		} else {
-			codes, err := s.store.Enable(s.id.user.UserId, req.Code)
+			codes, err := s.store.Enable(s.challenge, req.Code)
 			if err != nil {
 				s.refuse(c, err)
 				return
@@ -165,11 +177,6 @@ func LoginVerify(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 			msg = "登录成功，并启用两步验证"
 		}
 
-		if err := twofactor.ConsumeChallenge(req.Challenge); err != nil {
-			// The code is spent either way, so what is left of the challenge
-			// opens nothing without another one.
-			api.GetRequestLogger(c).Errorf("consume two-factor challenge: %s", err)
-		}
 		LoginLogToDB(c, "2", msg, s.id.user.Username)
 		finishLogin(c, mw, s.id, nil)
 	}
@@ -194,8 +201,9 @@ func LoginResponse(c *gin.Context, _ int, token string, expire time.Time) {
 // secondStep is a challenge that checked out, with the account behind it as it
 // is now rather than as it was when the password was entered.
 type secondStep struct {
-	id    identity
-	store *twofactor.Store
+	id        identity
+	store     *twofactor.Store
+	challenge twofactor.Challenge
 }
 
 // openSecondStep answers the request itself when it returns false.
@@ -207,22 +215,28 @@ func openSecondStep(c *gin.Context, challenge string) (s secondStep, ok bool) {
 		response.Error(c, http.StatusInternalServerError, nil, "数据库连接获取失败")
 		return s, false
 	}
-	userID, err := twofactor.ChallengeUser(challenge)
+	// The database is the one this host's tenant uses, and the challenge is in
+	// it: another tenant's is not found here.
+	s.store, err = twofactor.NewStore(db)
 	if err != nil {
+		s.refuse(c, err)
+		return s, false
+	}
+	s.challenge, err = s.store.Find(challenge, twofactor.PurposeLogin)
+	if errors.Is(err, twofactor.ErrChallenge) {
 		response.Error(c, http.StatusGone, err, "")
+		return s, false
+	}
+	if err != nil {
+		s.refuse(c, err)
 		return s, false
 	}
 	// Disabled or deleted since the password was entered: say no more than an
 	// expired challenge would.
-	s.id, err = identityByID(db, userID)
+	s.id, err = identityByID(db, s.challenge.UserID)
 	if err != nil {
 		LoginLogToDB(c, "1", "两步验证失败，账号不可用", s.id.user.Username)
 		response.Error(c, http.StatusGone, twofactor.ErrChallenge, "")
-		return s, false
-	}
-	s.store, err = twofactor.NewStore(db)
-	if err != nil {
-		s.refuse(c, err)
 		return s, false
 	}
 	return s, true
@@ -249,6 +263,11 @@ func (s secondStep) refuse(c *gin.Context, err error) {
 		reason = "两步验证失败，验证码已使用过"
 	case errors.Is(err, twofactor.ErrLocked):
 		reason = "两步验证失败，错误次数过多已锁定"
+	case errors.Is(err, twofactor.ErrChallenge):
+		// It was good when this request began: another one used it first, or
+		// the password changed in between.
+		reason = "两步验证失败，登录凭据已失效"
+		code = http.StatusGone
 	case errors.Is(err, twofactor.ErrNotEnabled), errors.Is(err, twofactor.ErrAlreadyEnabled):
 		// The account changed under the login: an administrator switched the
 		// second factor off, or another session switched it on.

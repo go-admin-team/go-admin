@@ -23,6 +23,7 @@ func TestMain(m *testing.M) {
 type userRow struct {
 	Account
 	Username  string
+	Password  string
 	DeletedAt int64 `gorm:"not null;default:0"`
 }
 
@@ -45,7 +46,7 @@ func testStore(t *testing.T) (*Store, *time.Time) {
 			_ = conn.Close()
 		}
 	})
-	if err := db.AutoMigrate(&userRow{}, &BackupCode{}); err != nil {
+	if err := db.AutoMigrate(&userRow{}, &BackupCode{}, &Challenge{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []int{userID, userID + 1} {
@@ -85,14 +86,41 @@ func wrongCode(t *testing.T, secret string, at time.Time) string {
 	return ""
 }
 
-// enrol enables the second factor and moves the clock past the code used.
-func enrol(t *testing.T, s *Store, now *time.Time) (secret string, backupCodes []string) {
+// issue is a challenge as the next request finds it.
+func issue(t *testing.T, s *Store, purpose Purpose) (token string, ch Challenge) {
 	t.Helper()
-	secret, _, err := s.Setup(userID, "alice")
+	token, err := s.Issue(userID, purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupCodes, err = s.Enable(userID, codeFor(t, secret, *now))
+	return token, find(t, s, token, purpose)
+}
+
+func find(t *testing.T, s *Store, token string, purpose Purpose) Challenge {
+	t.Helper()
+	ch, err := s.Find(token, purpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ch
+}
+
+// setup starts an enrolment.
+func setup(t *testing.T, s *Store) (ch Challenge, secret string) {
+	t.Helper()
+	token, ch := issue(t, s, PurposeSetup)
+	secret, _, err := s.Enroll(ch, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return find(t, s, token, PurposeSetup), secret
+}
+
+// enrol enables the second factor and moves the clock past the code used.
+func enrol(t *testing.T, s *Store, now *time.Time) (secret string, backupCodes []string) {
+	t.Helper()
+	ch, secret := setup(t, s)
+	backupCodes, err := s.Enable(ch, codeFor(t, secret, *now))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,38 +130,39 @@ func enrol(t *testing.T, s *Store, now *time.Time) (secret string, backupCodes [
 
 func TestNothingIsOnUntilACodeConfirmsIt(t *testing.T) {
 	s, now := testStore(t)
-	if _, err := s.Enable(userID, "123456"); !errors.Is(err, ErrCode) {
-		t.Errorf("enabling before setup gave %v", err)
+	token, ch := issue(t, s, PurposeSetup)
+	if _, err := s.Enable(ch, "123456"); !errors.Is(err, ErrCode) {
+		t.Errorf("enabling before a secret was issued gave %v", err)
 	}
-	first, uri, err := s.Setup(userID, "alice")
+	secret, uri, err := s.Enroll(ch, "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(uri, first) || !strings.Contains(uri, "alice") {
+	if !strings.Contains(uri, secret) || !strings.Contains(uri, "alice") {
 		t.Errorf("uri %s lacks the secret or the account", uri)
 	}
-	if a, _ := s.Load(userID); a.IsEnabled() || a.Secret == "" || strings.Contains(a.Secret, first) {
-		t.Errorf("after setup the account is enabled=%v secret=%q", a.IsEnabled(), a.Secret)
+	ch = find(t, s, token, PurposeSetup)
+	if ch.Secret == "" || strings.Contains(ch.Secret, secret) {
+		t.Errorf("the pending secret is stored as %q", ch.Secret)
 	}
-	if _, err := s.Enable(userID, wrongCode(t, first, *now)); !errors.Is(err, ErrCode) {
+	if a, _ := s.Load(userID); a.IsEnabled() || a.Secret != "" {
+		t.Errorf("before a code the account is enabled=%v secret=%q", a.IsEnabled(), a.Secret)
+	}
+	if again, _, err := s.Enroll(ch, "alice"); err != nil || again != secret {
+		t.Errorf("asking again gave another secret: %v", err)
+	}
+	if _, err := s.Enable(ch, wrongCode(t, secret, *now)); !errors.Is(err, ErrCode) {
 		t.Errorf("a wrong code gave %v", err)
 	}
-	second, _, err := s.Setup(userID, "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second == first {
-		t.Fatal("setup handed out the same secret twice")
-	}
-	codes, err := s.Enable(userID, codeFor(t, second, *now))
+	codes, err := s.Enable(ch, codeFor(t, secret, *now))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(codes) != backupCodeCount {
 		t.Errorf("%d backup codes, want %d", len(codes), backupCodeCount)
 	}
-	if a, _ := s.Load(userID); !a.IsEnabled() {
-		t.Error("not enabled after a right code")
+	if a, _ := s.Load(userID); !a.IsEnabled() || a.Fails != 0 {
+		t.Errorf("after a right code: %+v", a)
 	}
 	if a, _ := s.Load(userID + 1); a.IsEnabled() || a.Secret != "" {
 		t.Error("another user was changed")
@@ -143,10 +172,13 @@ func TestNothingIsOnUntilACodeConfirmsIt(t *testing.T) {
 func TestAnEnrolledAccountCannotBeEnrolledOver(t *testing.T) {
 	s, now := testStore(t)
 	secret, _ := enrol(t, s, now)
-	if _, _, err := s.Setup(userID, "alice"); !errors.Is(err, ErrAlreadyEnabled) {
-		t.Errorf("setup gave %v", err)
+	_, ch := issue(t, s, PurposeSetup)
+	if _, _, err := s.Enroll(ch, "alice"); !errors.Is(err, ErrAlreadyEnabled) {
+		t.Errorf("enrolling gave %v", err)
 	}
-	if _, err := s.Enable(userID, codeFor(t, secret, *now)); !errors.Is(err, ErrAlreadyEnabled) {
+	// As if the secret had been issued a moment before the account was enrolled.
+	ch.Secret = "anything"
+	if _, err := s.Enable(ch, codeFor(t, secret, *now)); !errors.Is(err, ErrAlreadyEnabled) {
 		t.Errorf("enable gave %v", err)
 	}
 	if m, err := s.Verify(userID, codeFor(t, secret, *now)); err != nil || m != MethodTOTP {
@@ -156,12 +188,9 @@ func TestAnEnrolledAccountCannotBeEnrolledOver(t *testing.T) {
 
 func TestACodeWorksOnce(t *testing.T) {
 	s, now := testStore(t)
-	secret, _, err := s.Setup(userID, "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ch, secret := setup(t, s)
 	code := codeFor(t, secret, *now)
-	if _, err := s.Enable(userID, code); err != nil {
+	if _, err := s.Enable(ch, code); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Verify(userID, code); !errors.Is(err, ErrCodeUsed) {
@@ -323,9 +352,7 @@ func TestDisableForgetsEverything(t *testing.T) {
 			t.Errorf("a code still did something: %v", err)
 		}
 	}
-	if _, _, err := s.Setup(userID, "alice"); err != nil {
-		t.Errorf("cannot enrol again: %v", err)
-	}
+	enrol(t, s, now) // and it can be turned on again
 }
 
 func TestADeletedUserHasNoSecondFactor(t *testing.T) {

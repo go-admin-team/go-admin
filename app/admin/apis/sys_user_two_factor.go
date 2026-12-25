@@ -68,17 +68,17 @@ func (e SysUserTwoFactor) Setup(c *gin.Context) {
 
 // Enable
 // @Summary 启用两步验证
-// @Description 返回的备用码只显示这一次
+// @Description 提交 setup 返回的 challenge 和一个验证码。返回的备用码只显示这一次；410 表示绑定已失效，需重新开始
 // @Tags 个人中心
 // @Accept  application/json
 // @Product application/json
-// @Param data body dto.TwoFactorCodeReq true "body"
+// @Param data body dto.TwoFactorEnableReq true "body"
 // @Success 200 {object} response.Response{data=dto.TwoFactorEnableResp} "{"code": 200, "data": {...}}"
 // @Router /api/v1/user/two-factor/enable [post]
 // @Security Bearer
 func (e SysUserTwoFactor) Enable(c *gin.Context) {
 	s := service.SysUserTwoFactor{}
-	req := dto.TwoFactorCodeReq{}
+	req := dto.TwoFactorEnableReq{}
 	if err := e.MakeContext(c).MakeOrm().Bind(&req, binding.JSON).MakeService(&s.Service).Errors; err != nil {
 		e.Logger.Error(err)
 		e.Error(http.StatusBadRequest, err, "参数错误")
@@ -86,7 +86,11 @@ func (e SysUserTwoFactor) Enable(c *gin.Context) {
 	}
 	resp := dto.TwoFactorEnableResp{}
 	if err := s.Enable(user.GetUserId(c), &req, &resp); err != nil {
-		e.Error(http.StatusBadRequest, err, err.Error())
+		code := http.StatusBadRequest
+		if errors.Is(err, service.ErrTwoFactorSetupExpired) {
+			code = http.StatusGone
+		}
+		e.Error(code, err, err.Error())
 		return
 	}
 	handler.LoginLogToDB(c, "2", "启用两步验证", user.GetUserName(c))

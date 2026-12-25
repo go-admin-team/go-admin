@@ -1,10 +1,20 @@
 package version
 
 import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/go-admin-team/go-admin-core/v2/sdk/config"
 	"gorm.io/gorm"
 
 	"go-admin/app/admin/models"
@@ -16,8 +26,10 @@ const userMenuId = 3
 // The part of the two tables this migration finds on an installation that
 // predates it.
 type userBeforeTwoFactor struct {
-	UserId   int `gorm:"primaryKey;autoIncrement"`
-	Username string
+	UserId    int `gorm:"primaryKey;autoIncrement"`
+	Username  string
+	Password  string
+	DeletedAt int64 `gorm:"not null;default:0"`
 }
 
 func (userBeforeTwoFactor) TableName() string { return "sys_user" }
@@ -86,10 +98,15 @@ func TestResetTwoFactorButtonNeedsTheUserPage(t *testing.T) {
 // Upgrading must not change how anybody logs in. The rows are written before
 // the columns exist, as they are on an installation being upgraded.
 func TestTwoFactorColumnsLeaveExistingRowsOff(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "test.db")+"?_pragma=busy_timeout(10000)"), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if conn, err := db.DB(); err == nil {
+			_ = conn.Close()
+		}
+	})
 	upgradeOn(t, db)
 }
 
@@ -99,7 +116,7 @@ func TestTwoFactorColumnsOnSQLServer(t *testing.T) { upgradeOn(t, sqlserverDB(t)
 
 func upgradeOn(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	tables := []interface{}{new(twofactor.BackupCode), new(userBeforeTwoFactor), new(roleBeforeTwoFactor)}
+	tables := []interface{}{new(twofactor.BackupCode), new(twofactor.Challenge), new(userBeforeTwoFactor), new(roleBeforeTwoFactor)}
 	if err := db.Migrator().DropTable(tables...); err != nil {
 		t.Fatal(err)
 	}
@@ -137,4 +154,80 @@ func upgradeOn(t *testing.T, db *gorm.DB) {
 	if !db.Migrator().HasTable(&twofactor.BackupCode{}) {
 		t.Error("no backup code table")
 	}
+	if !db.Migrator().HasTable(&twofactor.Challenge{}) {
+		t.Error("no challenge table")
+	}
+	logInOn(t, db, account.UserID)
+}
+
+// logInOn takes the upgraded user through enrolling and logging in. What keeps
+// a challenge from being redeemed twice is a statement each database runs its
+// own way, so it is worth asking all of them.
+func logInOn(t *testing.T, db *gorm.DB, userID int) {
+	t.Helper()
+	previous := config.JwtConfig.Secret
+	config.JwtConfig.Secret = "test"
+	t.Cleanup(func() { config.JwtConfig.Secret = previous })
+	store, err := twofactor.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	find := func(token string, purpose twofactor.Purpose) twofactor.Challenge {
+		t.Helper()
+		ch, err := store.Find(token, purpose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ch
+	}
+	token, err := store.Issue(userID, twofactor.PurposeSetup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _, err := store.Enroll(find(token, twofactor.PurposeSetup), "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupCodes, err := store.Enable(find(token, twofactor.PurposeSetup), authenticatorCode(t, secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if token, err = store.Issue(userID, twofactor.PurposeLogin); err != nil {
+		t.Fatal(err)
+	}
+	ch := find(token, twofactor.PurposeLogin)
+	errs := make([]error, 4)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Go(func() { _, errs[i] = store.Redeem(ch, backupCodes[i]) })
+	}
+	wg.Wait()
+	redeemed := 0
+	for _, err := range errs {
+		if err == nil {
+			redeemed++
+		} else if !errors.Is(err, twofactor.ErrChallenge) {
+			t.Error(err)
+		}
+	}
+	if redeemed != 1 {
+		t.Errorf("one challenge was redeemed %d times", redeemed)
+	}
+	if left, err := store.BackupCodesLeft(userID); err != nil || left != int64(len(backupCodes)-1) {
+		t.Errorf("%d backup codes left: %v", left, err)
+	}
+}
+
+// authenticatorCode stands in for the user's phone.
+func authenticatorCode(t *testing.T, secret string) string {
+	t.Helper()
+	key, err := base32.StdEncoding.DecodeString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha1.New, key)
+	_ = binary.Write(mac, binary.BigEndian, time.Now().Unix()/30)
+	sum := mac.Sum(nil)
+	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(sum[sum[19]&15:])&0x7fffffff)%1_000_000)
 }

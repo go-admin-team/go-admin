@@ -8,8 +8,6 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
-
-	ext "go-admin/config"
 )
 
 const (
@@ -63,8 +61,8 @@ type Account struct {
 	// Enabled is nullable rather than defaulted: the dialects this repository
 	// supports do not agree on how a boolean default is spelled. NULL is off.
 	Enabled *bool `json:"-" gorm:"column:two_factor_enabled;comment:是否启用两步验证"`
-	// Secret is encrypted, see secret.go. Between setup and confirmation it is
-	// set while Enabled is not.
+	// Secret is encrypted, see secret.go. One that no code has confirmed yet is
+	// in its Challenge and not here.
 	Secret string `json:"-" gorm:"column:two_factor_secret;size:255;comment:两步验证密钥(加密)"`
 	// LastStep is the newest TOTP step accepted. Nothing at or below it is
 	// accepted again.
@@ -126,44 +124,17 @@ func (s *Store) BackupCodesLeft(userID int) (n int64, err error) {
 	return n, err
 }
 
-// Setup gives the account a new secret and returns it, once, in both forms the
-// enrolment page needs. The second factor stays off until Enable sees a code
-// made from it. Calling it again replaces a secret that was never confirmed.
-func (s *Store) Setup(userID int, username string) (secret, uri string, err error) {
-	secret = newSecret()
-	sealed, err := seal(s.key, userID, secret)
-	if err != nil {
-		return "", "", err
-	}
-	res := row(s.db, userID).Where(notEnabled, false).
-		Update("two_factor_secret", sealed)
-	if res.Error != nil {
-		return "", "", res.Error
-	}
-	if res.RowsAffected == 0 {
-		return "", "", ErrAlreadyEnabled
-	}
-	return secret, provisioningURI(ext.ExtConfig.TwoFactor.IssuerName(), username, secret), nil
-}
-
 // Enable turns the second factor on, given a code that proves the secret from
-// Setup reached an authenticator. It returns the backup codes, which are not
-// readable afterwards.
-//
-// Wrong codes are not counted here: whoever calls this was just handed the
-// secret, so there is nothing to guess.
-func (s *Store) Enable(userID int, code string) (backupCodes []string, err error) {
-	account, err := s.Load(userID)
-	if err != nil {
-		return nil, err
-	}
-	if account.IsEnabled() {
-		return nil, ErrAlreadyEnabled
-	}
-	if account.Secret == "" {
+// Enroll reached an authenticator, and ends the challenge. It returns the
+// backup codes, which are not readable afterwards.
+func (s *Store) Enable(ch Challenge, code string) (backupCodes []string, err error) {
+	if ch.Secret == "" {
 		return nil, ErrCode
 	}
-	secret, err := open(s.key, userID, account.Secret)
+	if err = s.reserve(ch.UserID, false); err != nil {
+		return nil, err
+	}
+	secret, err := open(s.key, ch.UserID, ch.Secret)
 	if err != nil {
 		return nil, err
 	}
@@ -175,17 +146,18 @@ func (s *Store) Enable(userID int, code string) (backupCodes []string, err error
 		return nil, ErrCode
 	}
 
-	backupCodes, rows, err := newBackupCodes(userID)
+	backupCodes, rows, err := newBackupCodes(ch.UserID)
 	if err != nil {
 		return nil, err
 	}
 	err = s.db.Transaction(func(tx *gorm.DB) error {
-		// The secret is part of the condition: if Setup ran again meanwhile,
-		// the code above belongs to a secret that is no longer the one stored.
-		res := row(tx, userID).Where(notEnabled, false).
-			Where("two_factor_secret = ?", account.Secret).
+		if err := s.redeem(tx, ch); err != nil {
+			return err
+		}
+		res := row(tx, ch.UserID).Where(notEnabled, false).
 			Updates(map[string]any{
 				"two_factor_enabled":     true,
+				"two_factor_secret":      ch.Secret,
 				"two_factor_last_step":   step,
 				"two_factor_fails":       0,
 				"two_factor_fails_until": 0,
@@ -194,9 +166,9 @@ func (s *Store) Enable(userID int, code string) (backupCodes []string, err error
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
-			return ErrCode
+			return ErrAlreadyEnabled
 		}
-		if err := tx.Where("user_id = ?", userID).Delete(&BackupCode{}).Error; err != nil {
+		if err := tx.Where("user_id = ?", ch.UserID).Delete(&BackupCode{}).Error; err != nil {
 			return err
 		}
 		return tx.Create(&rows).Error
@@ -210,23 +182,53 @@ func (s *Store) Enable(userID int, code string) (backupCodes []string, err error
 // Verify checks a code from an authenticator or a backup code against an
 // enrolled account, and spends it.
 func (s *Store) Verify(userID int, code string) (Method, error) {
-	if err := s.reserve(userID); err != nil {
+	return s.verify(userID, code, nil)
+}
+
+// Redeem is Verify for the holder of a challenge, and ends the challenge along
+// with the code. A right code for a challenge somebody else just used is not
+// spent, and a wrong code leaves the challenge as it was.
+func (s *Store) Redeem(ch Challenge, code string) (Method, error) {
+	return s.verify(ch.UserID, code, func(tx *gorm.DB) error { return s.redeem(tx, ch) })
+}
+
+// verify runs with, if there is one, in the transaction that spends the code.
+func (s *Store) verify(userID int, code string, with func(tx *gorm.DB) error) (method Method, err error) {
+	if err = s.reserve(userID, true); err != nil {
 		return "", err
 	}
 	code = normalise(code)
+	method = MethodBackup
+	check := s.checkBackup
 	if looksLikeTOTP(code) {
-		return MethodTOTP, s.verifyTOTP(userID, code)
+		method = MethodTOTP
+		check = s.checkTOTP
 	}
-	return MethodBackup, s.verifyBackup(userID, code)
+	spend, err := check(userID, code)
+	if err != nil {
+		return method, err
+	}
+	return method, s.db.Transaction(func(tx *gorm.DB) error {
+		if with != nil {
+			if err := with(tx); err != nil {
+				return err
+			}
+		}
+		return spend(tx)
+	})
 }
 
-// reserve counts an attempt before the code is looked at, and refuses it when
-// the account has used up its attempts.
+// reserve counts an attempt before anything is looked at, and refuses it when
+// the account has used up its attempts. Wrong codes count, and so does every
+// secret handed out for enrolment.
 //
 // Counting first is what makes the limit hold: checked first and counted
 // after, a burst of parallel requests would all be checked against the same
 // count. A right code sets the count back to zero.
-func (s *Store) reserve(userID int) error {
+//
+// enrolled is whether the caller takes the account to have a second factor. An
+// account where that is not so is refused with the error that says it.
+func (s *Store) reserve(userID int, enrolled bool) error {
 	now := s.now().Unix()
 	err := row(s.db, userID).
 		Where("two_factor_fails > 0 AND two_factor_fails_until <= ?", now).
@@ -234,8 +236,12 @@ func (s *Store) reserve(userID int) error {
 	if err != nil {
 		return err
 	}
-	res := row(s.db, userID).
-		Where("two_factor_enabled = ? AND two_factor_fails < ?", true, maxFailures).
+	state := notEnabled
+	if enrolled {
+		state = "two_factor_enabled = ?"
+	}
+	res := row(s.db, userID).Where(state, enrolled).
+		Where("two_factor_fails < ?", maxFailures).
 		Updates(map[string]any{
 			"two_factor_fails":       gorm.Expr("two_factor_fails + 1"),
 			"two_factor_fails_until": now + int64(lockout/time.Second),
@@ -250,36 +256,43 @@ func (s *Store) reserve(userID int) error {
 	if err != nil {
 		return err
 	}
-	if !account.IsEnabled() {
+	switch {
+	case enrolled && !account.IsEnabled():
 		return ErrNotEnabled
+	case !enrolled && account.IsEnabled():
+		return ErrAlreadyEnabled
 	}
 	return ErrLocked
 }
 
-func (s *Store) verifyTOTP(userID int, code string) error {
+// spender uses up a code that was found to be right, or reports that somebody
+// else did in the meantime.
+type spender func(tx *gorm.DB) error
+
+func (s *Store) checkTOTP(userID int, code string) (spender, error) {
 	account, err := s.Load(userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	secret, err := open(s.key, userID, account.Secret)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	step, ok, err := matchStep(secret, code, s.now())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !ok {
-		return ErrCode
+		return nil, ErrCode
 	}
-	return s.accept(userID, step)
+	return func(tx *gorm.DB) error { return accept(tx, userID, step) }, nil
 }
 
 // accept records the step of a right code, unless that step or a later one was
 // recorded before. The comparison and the write are one statement, so of two
 // requests carrying the same code exactly one gets through.
-func (s *Store) accept(userID int, step int64) error {
-	res := row(s.db, userID).
+func accept(tx *gorm.DB, userID int, step int64) error {
+	res := row(tx, userID).
 		Where("two_factor_enabled = ? AND two_factor_last_step < ?", true, step).
 		Updates(map[string]any{
 			"two_factor_last_step": step,
@@ -294,29 +307,31 @@ func (s *Store) accept(userID int, step int64) error {
 	return nil
 }
 
-func (s *Store) verifyBackup(userID int, code string) error {
+func (s *Store) checkBackup(userID int, code string) (spender, error) {
 	if len(code) != backupCodeLen {
-		return ErrCode
+		return nil, ErrCode
 	}
 	var rows []BackupCode
 	if err := s.db.Where("user_id = ?", userID).Find(&rows).Error; err != nil {
-		return err
+		return nil, err
 	}
 	for _, r := range rows {
 		if bcrypt.CompareHashAndPassword([]byte(r.CodeHash), []byte(code)) != nil {
 			continue
 		}
-		// The delete decides, for the reason accept's update does.
-		res := s.db.Where("id = ?", r.ID).Delete(&BackupCode{})
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			return ErrCodeUsed
-		}
-		return row(s.db, userID).Update("two_factor_fails", 0).Error
+		return func(tx *gorm.DB) error {
+			// The delete decides, for the reason accept's update does.
+			res := tx.Where("id = ?", r.ID).Delete(&BackupCode{})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return ErrCodeUsed
+			}
+			return row(tx, userID).Update("two_factor_fails", 0).Error
+		}, nil
 	}
-	return ErrCode
+	return nil, ErrCode
 }
 
 // Disable turns the second factor off and forgets everything about it. It

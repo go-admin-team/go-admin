@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,11 +58,42 @@ func newLoginServer(t *testing.T) *loginServer {
 		sdk.Runtime.SetCacheAdapter(previousCache)
 	})
 
-	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	db := newLoginDB(t)
+	mw, err := middleware.AuthInit()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&handler.SysUser{}, &handler.SysRole{}, &twofactor.BackupCode{}); err != nil {
+	s := &loginServer{t: t, db: db}
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		c.Set("db", s.db)
+		c.Set(pkg.LoggerKey, logger.NewHelper(logger.DefaultLogger))
+	})
+	engine.POST("/login", handler.LoginHandler(mw))
+	engine.POST("/login/enroll", handler.LoginEnroll)
+	engine.POST("/login/verify", handler.LoginVerify(mw))
+	// What a deployment that kept its old route would have.
+	engine.POST("/old-login", mw.LoginHandler)
+	engine.GET("/private", mw.MiddlewareFunc(), func(c *gin.Context) { c.String(http.StatusOK, "in") })
+	s.engine = engine
+	return s
+}
+
+// newLoginDB is one tenant's database. It is a file, so that concurrent
+// requests get connections of their own.
+func newLoginDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "test.db")+"?_pragma=busy_timeout(10000)"),
+		&gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if conn, err := db.DB(); err == nil {
+			_ = conn.Close()
+		}
+	})
+	if err := db.AutoMigrate(&handler.SysUser{}, &handler.SysRole{}, &twofactor.BackupCode{}, &twofactor.Challenge{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, field := range []string{"Secret", "LastStep", "Fails", "FailsUntil"} {
@@ -83,22 +116,7 @@ func newLoginServer(t *testing.T) *loginServer {
 		}
 	}
 
-	mw, err := middleware.AuthInit()
-	if err != nil {
-		t.Fatal(err)
-	}
-	engine := gin.New()
-	engine.Use(func(c *gin.Context) {
-		c.Set("db", db)
-		c.Set(pkg.LoggerKey, logger.NewHelper(logger.DefaultLogger))
-	})
-	engine.POST("/login", handler.LoginHandler(mw))
-	engine.POST("/login/enroll", handler.LoginEnroll)
-	engine.POST("/login/verify", handler.LoginVerify(mw))
-	// What a deployment that kept its old route would have.
-	engine.POST("/old-login", mw.LoginHandler)
-	engine.GET("/private", mw.MiddlewareFunc(), func(c *gin.Context) { c.String(http.StatusOK, "in") })
-	return &loginServer{t: t, db: db, engine: engine}
+	return db
 }
 
 type answer struct {
@@ -159,11 +177,22 @@ func (s *loginServer) enrolled(userID int) (secret string, backupCodes []string)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	secret, _, err = store.Setup(userID, "x")
+	token, err := store.Issue(userID, twofactor.PurposeSetup)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	backupCodes, err = store.Enable(userID, totp(s.t, secret, -1))
+	find := func() twofactor.Challenge {
+		ch, err := store.Find(token, twofactor.PurposeSetup)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		return ch
+	}
+	secret, _, err = store.Enroll(find(), "x")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	backupCodes, err = store.Enable(find(), totp(s.t, secret, -1))
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -318,6 +347,131 @@ func TestLockoutOutlivesTheChallenge(t *testing.T) {
 	a := s.verify(challenge, totp(t, secret, 0))
 	if a.Token != "" || a.Code != http.StatusBadRequest || a.Msg != twofactor.ErrLocked.Error() {
 		t.Errorf("answered %+v", a)
+	}
+}
+
+func TestPasswordChangedBetweenTheStepsDoesNotGetIn(t *testing.T) {
+	s := newLoginServer(t)
+	secret, _ := s.enrolled(1)
+	challenge := s.password("/login", "alice", password).Data.Challenge
+	if err := s.db.Table("sys_user").Where("user_id = 1").Update("password", "another hash").Error; err != nil {
+		t.Fatal(err)
+	}
+	if a := s.verify(challenge, totp(t, secret, 0)); a.Code != http.StatusGone || a.Token != "" {
+		t.Errorf("answered %+v", a)
+	}
+}
+
+// Tenants number their users alike and share one cache. A challenge from one
+// must mean nothing to another, whichever account it is for there.
+func TestAChallengeIsGoodForItsOwnTenantOnly(t *testing.T) {
+	s := newLoginServer(t)
+	first := s.db
+	s.enrolled(1)
+	second := newLoginDB(t)
+	s.db = second
+	secret, backup := s.enrolled(1)
+
+	s.db = first
+	alice := s.password("/login", "alice", password).Data.Challenge
+	bob := s.password("/login", "bob", password).Data.Challenge
+	if alice == "" || bob == "" {
+		t.Fatal("no challenge was issued")
+	}
+	s.db = second
+	for _, code := range []string{totp(t, secret, 0), backup[0]} {
+		if a := s.verify(alice, code); a.Code != http.StatusGone || a.Token != "" {
+			t.Errorf("the other tenant answered %+v", a)
+		}
+	}
+	if a := s.post("/login/enroll", map[string]string{"challenge": bob}); a.Code != http.StatusGone || a.Data.Secret != "" {
+		t.Errorf("the other tenant enrolled with it: %+v", a)
+	}
+	// Nor was anything spent there.
+	challenge := s.password("/login", "alice", password).Data.Challenge
+	if a := s.verify(challenge, backup[0]); a.Code != 200 {
+		t.Errorf("a login at the other tenant was answered %+v", a)
+	}
+}
+
+// Every code below is right, so it is the challenge that has to be spent once.
+func TestParallelRequestsGetOneToken(t *testing.T) {
+	s := newLoginServer(t)
+	secret, backup := s.enrolled(1)
+	challenge := s.password("/login", "alice", password).Data.Challenge
+	codes := append([]string{totp(t, secret, 0)}, backup[:4]...)
+	answers := make([]answer, len(codes))
+	var wg sync.WaitGroup
+	for i, code := range codes {
+		wg.Go(func() { answers[i] = s.verify(challenge, code) })
+	}
+	wg.Wait()
+	tokens := 0
+	for _, a := range answers {
+		if a.Token != "" {
+			tokens++
+		} else if a.Code != http.StatusGone {
+			t.Errorf("answered %+v", a)
+		}
+	}
+	if tokens != 1 {
+		t.Errorf("%d tokens for one challenge", tokens)
+	}
+}
+
+// The two steps may be served by different instances, and the default cache is
+// private to each.
+func TestTheStepsNeedNoSharedCache(t *testing.T) {
+	s := newLoginServer(t)
+	challenge := s.password("/login", "bob", password).Data.Challenge
+	sdk.Runtime.SetCacheAdapter(cache.NewMemory())
+	setup := s.post("/login/enroll", map[string]string{"challenge": challenge})
+	sdk.Runtime.SetCacheAdapter(cache.NewMemory())
+	if a := s.verify(challenge, totp(t, setup.Data.Secret, 0)); a.Code != 200 || !s.admits(a.Token) {
+		t.Errorf("answered %+v", a)
+	}
+}
+
+// Somebody else who knows the password starts an enrolment of their own. Their
+// secret must not be the one that ends up on the account.
+func TestEnrollingBelongsToTheLoginThatStartedIt(t *testing.T) {
+	s := newLoginServer(t)
+	enroll := func() (challenge, secret string) {
+		challenge = s.password("/login", "bob", password).Data.Challenge
+		return challenge, s.post("/login/enroll", map[string]string{"challenge": challenge}).Data.Secret
+	}
+	bob, secret := enroll()
+	other, otherSecret := enroll()
+	if secret == "" || secret == otherSecret {
+		t.Fatalf("secrets are %q and %q", secret, otherSecret)
+	}
+	if again := s.post("/login/enroll", map[string]string{"challenge": bob}); again.Data.Secret != secret {
+		t.Error("reloading the page changed the secret")
+	}
+	if a := s.verify(bob, totp(t, otherSecret, 0)); a.Token != "" {
+		t.Errorf("the other login's secret was accepted: %+v", a)
+	}
+	if a := s.verify(bob, totp(t, secret, 0)); a.Code != 200 || a.Token == "" {
+		t.Errorf("answered %+v", a)
+	}
+	if a := s.verify(other, totp(t, otherSecret, 0)); a.Code != http.StatusGone || a.Token != "" {
+		t.Errorf("the slower login was answered %+v", a)
+	}
+}
+
+// The requirement is looked at when somebody logs in. A token is not looked up
+// anywhere, so one that is out already runs until it expires.
+func TestRequirementTakesEffectAtTheNextLogin(t *testing.T) {
+	s := newLoginServer(t)
+	token := s.password("/login", "alice", password).Token
+	if err := s.db.Table("sys_role").Where("role_id = 1").Update("two_factor_required", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !s.admits(token) {
+		t.Error("the open session ended")
+	}
+	if a := s.password("/login", "alice", password); a.Token != "" || !a.Data.SetupRequired {
+		t.Errorf("the next login was answered %+v", a)
 	}
 }
 

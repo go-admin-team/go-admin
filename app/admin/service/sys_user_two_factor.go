@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"time"
 
 	"github.com/go-admin-team/go-admin-core/v2/sdk/pkg"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/service"
@@ -18,6 +19,9 @@ type SysUserTwoFactor struct {
 	service.Service
 }
 
+// ErrTwoFactorSetupExpired is an enrolment that has to be started again.
+var ErrTwoFactorSetupExpired = errors.New("绑定已失效，请重新开始")
+
 // twoFactorRefusals are the errors that are an answer to the user. Anything
 // else is a fault of ours: logged here, and not repeated to the client.
 var twoFactorRefusals = []error{
@@ -26,6 +30,9 @@ var twoFactorRefusals = []error{
 }
 
 func (e *SysUserTwoFactor) fail(err error) error {
+	if errors.Is(err, twofactor.ErrChallenge) {
+		return ErrTwoFactorSetupExpired
+	}
 	for _, refusal := range twoFactorRefusals {
 		if errors.Is(err, refusal) {
 			return err
@@ -73,19 +80,40 @@ func (e *SysUserTwoFactor) Setup(userId int, c *dto.TwoFactorSetupReq, resp *dto
 	if ok, err := pkg.CompareHashAndPassword(user.Password, c.Password); err != nil || !ok {
 		return errors.New("密码错误")
 	}
-	if resp.Secret, resp.URI, err = store.Setup(userId, user.Username); err != nil {
+	if user.TwoFactorEnabled {
+		return e.fail(twofactor.ErrAlreadyEnabled)
+	}
+	if resp.Challenge, err = store.Issue(userId, twofactor.PurposeSetup); err != nil {
 		return e.fail(err)
 	}
+	ch, err := store.Find(resp.Challenge, twofactor.PurposeSetup)
+	if err != nil {
+		return e.fail(err)
+	}
+	if resp.Secret, resp.URI, err = store.Enroll(ch, user.Username); err != nil {
+		return e.fail(err)
+	}
+	resp.ExpiresIn = int(twofactor.ChallengeTTL / time.Second)
 	return nil
 }
 
 // Enable 确认验证码并启用
-func (e *SysUserTwoFactor) Enable(userId int, c *dto.TwoFactorCodeReq, resp *dto.TwoFactorEnableResp) error {
+//
+// It takes the challenge Setup answered with, so a session that did not start
+// the enrolment cannot finish it, nor can one that started it long ago.
+func (e *SysUserTwoFactor) Enable(userId int, c *dto.TwoFactorEnableReq, resp *dto.TwoFactorEnableResp) error {
 	store, err := twofactor.NewStore(e.Orm)
 	if err != nil {
 		return e.fail(err)
 	}
-	if resp.BackupCodes, err = store.Enable(userId, c.Code); err != nil {
+	ch, err := store.Find(c.Challenge, twofactor.PurposeSetup)
+	if err != nil {
+		return e.fail(err)
+	}
+	if ch.UserID != userId {
+		return ErrTwoFactorSetupExpired
+	}
+	if resp.BackupCodes, err = store.Enable(ch, c.Code); err != nil {
 		return e.fail(err)
 	}
 	return nil

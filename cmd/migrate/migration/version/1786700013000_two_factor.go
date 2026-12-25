@@ -14,8 +14,9 @@ import (
 )
 
 // Two-factor login: columns on sys_user for the user's second factor, one on
-// sys_role for requiring it, the backup codes table, and the button with which
-// an administrator clears another user's second factor.
+// sys_role for requiring it, the tables of backup codes and of logins waiting
+// for their second step, and the button with which an administrator clears
+// another user's second factor.
 //
 // Nothing here turns it on for anybody. Every existing user is left without a
 // second factor and every existing role without the requirement, so logging in
@@ -68,7 +69,7 @@ func addTwoFactorTables(tx *gorm.DB) error {
 			return err
 		}
 	}
-	return m.AutoMigrate(&twofactor.BackupCode{})
+	return m.AutoMigrate(&twofactor.BackupCode{}, &twofactor.Challenge{})
 }
 
 // addResetTwoFactorButton adds the button beside the other buttons of the user
