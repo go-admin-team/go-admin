@@ -124,8 +124,11 @@ func (e *SysMenu) Insert(c *dto.SysMenuInsertReq) *SysMenu {
 func (e *SysMenu) initPaths(tx *gorm.DB, menu *models.SysMenu) error {
 	var err error
 	var data models.SysMenu
-	parentMenu := new(models.SysMenu)
+	if err = validateMenuParent(tx, menu.MenuId, menu.ParentId); err != nil {
+		return err
+	}
 	if menu.ParentId != 0 {
+		parentMenu := new(models.SysMenu)
 		err = tx.Model(&data).First(parentMenu, menu.ParentId).Error
 		if err != nil {
 			return err
@@ -165,6 +168,11 @@ func (e *SysMenu) Update(c *dto.SysMenuUpdateReq) *SysMenu {
 		return e
 	}
 	c.Generate(&model)
+	if err = validateMenuParent(tx, model.MenuId, model.ParentId); err != nil {
+		e.Log.Errorf("invalid menu parent: %s", err)
+		_ = e.AddError(err)
+		return e
+	}
 	model.SysApi = alist
 	db := tx.Model(&model).Session(&gorm.Session{FullSaveAssociations: true}).Debug().Save(&model)
 	if err = db.Error; err != nil {
@@ -341,38 +349,51 @@ func menuCall(menuList *[]models.SysMenu, menu models.SysMenu) models.SysMenu {
 	return menu
 }
 
-func menuDistinct(menuList []models.SysMenu) (result []models.SysMenu) {
-	distinctMap := make(map[int]struct{}, len(menuList))
-	for _, menu := range menuList {
-		if _, ok := distinctMap[menu.MenuId]; !ok {
-			distinctMap[menu.MenuId] = struct{}{}
-			result = append(result, menu)
-		}
-	}
-	return result
-}
-
+// recursiveSetMenu 批量加载角色菜单及其父级，并检查父级关系是否成环。
 func recursiveSetMenu(orm *gorm.DB, mIds []int, menus *[]models.SysMenu) error {
 	if len(mIds) == 0 || menus == nil {
 		return nil
 	}
-	var subMenus []models.SysMenu
-	err := orm.Where(fmt.Sprintf(" menu_type in ('%s', '%s', '%s') and menu_id in ?",
-		cModels.Directory, cModels.Menu, cModels.Button), mIds).Order("sort").Find(&subMenus).Error
-	if err != nil {
-		return err
+	visited := make(map[int]struct{})
+	parents := make(map[int]int)
+	// 每个菜单 ID 只查询一次，避免沿着循环父级重复查询。
+	for len(mIds) > 0 {
+		ids := make([]int, 0, len(mIds))
+		for _, id := range mIds {
+			if id == 0 {
+				continue
+			}
+			if _, ok := visited[id]; ok {
+				continue
+			}
+			visited[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			break
+		}
+
+		var subMenus []models.SysMenu
+		err := orm.Where(fmt.Sprintf(" menu_type in ('%s', '%s', '%s') and menu_id in ?",
+			cModels.Directory, cModels.Menu, cModels.Button), ids).Order("sort").Find(&subMenus).Error
+		if err != nil {
+			return err
+		}
+
+		nextIDs := make([]int, 0, len(subMenus))
+		for _, menu := range subMenus {
+			parents[menu.MenuId] = menu.ParentId
+			if menu.ParentId != 0 {
+				nextIDs = append(nextIDs, menu.ParentId)
+			}
+			if menu.MenuType != cModels.Button {
+				*menus = append(*menus, menu)
+			}
+		}
+		mIds = nextIDs
 	}
 
-	subIds := make([]int, 0)
-	for _, menu := range subMenus {
-		if menu.ParentId != 0 {
-			subIds = append(subIds, menu.ParentId)
-		}
-		if menu.MenuType != cModels.Button {
-			*menus = append(*menus, menu)
-		}
-	}
-	return recursiveSetMenu(orm, subIds, menus)
+	return checkMenuParentCycles(parents)
 }
 
 // SetMenuRole 获取左侧菜单树使用
@@ -416,11 +437,54 @@ func (e *SysMenu) getByRoleName(roleName string) ([]models.SysMenu, error) {
 			if err := recursiveSetMenu(e.Orm, mIds, &data); err != nil {
 				return nil, err
 			}
-
-			data = menuDistinct(data)
 		}
 	}
 
 	sort.Sort(models.SysMenuSlice(data))
 	return data, err
+}
+
+// validateMenuParent 校验菜单的父级链，防止创建或更新菜单时形成环形关系。
+func validateMenuParent(tx *gorm.DB, menuID, parentID int) error {
+	// 先记下本次拟写入的父级关系，向上查找时也能发现回到当前菜单的环。
+	parents := map[int]int{menuID: parentID}
+	for id := parentID; id != 0; {
+		if _, ok := parents[id]; ok {
+			return checkMenuParentCycles(parents)
+		}
+		var parent models.SysMenu
+		if err := tx.First(&parent, id).Error; err != nil {
+			return err
+		}
+		parents[id] = parent.ParentId
+		id = parent.ParentId
+	}
+	return nil
+}
+
+// checkMenuParentCycles 检查已经加载的菜单父级关系是否包含循环。
+func checkMenuParentCycles(parents map[int]int) error {
+	done := make(map[int]struct{}, len(parents))
+	for start := range parents {
+		// 当前路径中重复出现的节点才算成环，遇到已检查的父级可以停止。
+		path := make([]int, 0)
+		positions := make(map[int]int)
+		for id := start; id != 0; id = parents[id] {
+			if _, ok := done[id]; ok {
+				break
+			}
+			if position, ok := positions[id]; ok {
+				return fmt.Errorf("menu parent cycle detected: %v", append(path[position:], id))
+			}
+			if _, ok := parents[id]; !ok {
+				break
+			}
+			positions[id] = len(path)
+			path = append(path, id)
+		}
+		for _, id := range path {
+			done[id] = struct{}{}
+		}
+	}
+	return nil
 }
