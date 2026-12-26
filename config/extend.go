@@ -19,6 +19,7 @@ type Extend struct {
 	FileStore FileStore
 	RateLimit RateLimit
 	Shutdown  Shutdown
+	TwoFactor TwoFactor
 }
 
 // DefaultInboundQPS is the limit applied when nothing is configured. It is the
@@ -207,4 +208,34 @@ func (b ShutdownBudget) Overrun() int {
 		return 0
 	}
 	return b.Total() - b.Grace + 1
+}
+
+// DefaultTwoFactorIssuer is the name an authenticator shows above the code when
+// nothing is configured.
+const DefaultTwoFactorIssuer = "go-admin"
+
+// TwoFactor 两步验证。
+//
+//	extend:
+//	  twoFactor:
+//	    secretKey: ""
+//	    issuer: go-admin
+type TwoFactor struct {
+	// SecretKey encrypts the TOTP secrets in sys_user. Absent means the key is
+	// derived from settings.jwt.secret.
+	//
+	// Changing whichever of the two is in use makes the stored secrets
+	// unreadable. Backup codes keep working, and an administrator can switch
+	// the second factor off for an account so that it can be set up again.
+	SecretKey string
+	// Issuer is the name an authenticator shows above the code.
+	Issuer string
+}
+
+// IssuerName applies the default.
+func (t TwoFactor) IssuerName() string {
+	if t.Issuer == "" {
+		return DefaultTwoFactorIssuer
+	}
+	return t.Issuer
 }

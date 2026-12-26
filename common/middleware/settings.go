@@ -32,5 +32,11 @@ var CasbinExclude = []UrlInfo{
 	{Url: "/api/v1/server-monitor", Method: "GET"},
 	{Url: "/api/v1/public/uploadFile", Method: "POST"},
 	{Url: "/api/v1/user/pwd/set", Method: "PUT"},
+	// These four act on the caller's own account, whose id comes from the
+	// token. /user/two-factor/reset acts on somebody else's and is not here.
+	{Url: "/api/v1/user/two-factor", Method: "GET"},
+	{Url: "/api/v1/user/two-factor/setup", Method: "POST"},
+	{Url: "/api/v1/user/two-factor/enable", Method: "POST"},
+	{Url: "/api/v1/user/two-factor/disable", Method: "POST"},
 	{Url: "/api/v1/sys-user", Method: "PUT"},
 }

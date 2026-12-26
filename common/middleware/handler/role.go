@@ -12,9 +12,11 @@ type SysRole struct {
 	Remark    string `json:"remark" gorm:"size:255;"`                //备注
 	Admin     bool   `json:"admin" gorm:"size:4;"`
 	DataScope string `json:"dataScope" gorm:"size:128;"`
-	Params    string `json:"params" gorm:"-"`
-	MenuIds   []int  `json:"menuIds" gorm:"-"`
-	DeptIds   []int  `json:"deptIds" gorm:"-"`
+	// TwoFactorRequired makes the second step compulsory for the role.
+	TwoFactorRequired bool   `json:"twoFactorRequired" gorm:"comment:是否强制两步验证"`
+	Params            string `json:"params" gorm:"-"`
+	MenuIds           []int  `json:"menuIds" gorm:"-"`
+	DeptIds           []int  `json:"deptIds" gorm:"-"`
 	models.ControlBy
 	models.ModelTime
 }

@@ -67,6 +67,7 @@ func demoAllows(method, route, uri string) bool {
 	return method == http.MethodGet ||
 		method == http.MethodOptions ||
 		uri == "/api/v1/login" ||
+		uri == "/api/v1/login/verify" ||
 		uri == "/api/v1/logout"
 }
 

@@ -423,6 +423,11 @@ func (e SysUser) GetProfile(c *gin.Context) {
 	}, "查询成功")
 }
 
+// capabilities names what this server can do that an earlier release cannot. The
+// front end is released on its own schedule and asks here before it offers a
+// setting whose route may not exist.
+var capabilities = []string{"twoFactor"}
+
 // GetInfo
 // @Summary 获取个人信息
 // @Description 获取JSON
@@ -484,6 +489,7 @@ func (e SysUser) GetInfo(c *gin.Context) {
 	mp["userId"] = sysUser.UserId
 	mp["deptId"] = sysUser.DeptId
 	mp["name"] = sysUser.NickName
+	mp["capabilities"] = capabilities
 	mp["code"] = 200
 	e.OK(mp, "")
 }
