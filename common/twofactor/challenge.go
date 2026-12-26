@@ -74,10 +74,10 @@ func digest(token string) string {
 // authenticator, ends every challenge issued before it.
 func stampOf(db *gorm.DB, userID int) (string, error) {
 	var a struct {
-		Username string
-		Password string
-		Enabled  *bool  `gorm:"column:two_factor_enabled"`
-		Secret   string `gorm:"column:two_factor_secret"`
+		Username     string
+		PasswordHash string `gorm:"column:password"` // bcrypt, never the password itself
+		Enabled      *bool  `gorm:"column:two_factor_enabled"`
+		Secret       string `gorm:"column:two_factor_secret"`
 	}
 	err := row(db, userID).
 		Select("username", "password", "two_factor_enabled", "COALESCE(two_factor_secret, '') AS two_factor_secret").
@@ -87,7 +87,7 @@ func stampOf(db *gorm.DB, userID int) (string, error) {
 	}
 	// %q keeps the parts apart, whatever is in them.
 	return digest(fmt.Sprintf("%d %q %q %t %q",
-		userID, a.Username, a.Password, a.Enabled != nil && *a.Enabled, a.Secret)), nil
+		userID, a.Username, a.PasswordHash, a.Enabled != nil && *a.Enabled, a.Secret)), nil
 }
 
 // Issue records that userID proved its password, and returns the challenge.
