@@ -77,7 +77,7 @@ func Authenticator(c *gin.Context) (interface{}, error) {
 		}
 		return out.id.payload(), nil
 	}
-	id, err := passwordStep(c)
+	id, err := firstStep(c)
 	if err != nil {
 		return nil, err
 	}
@@ -99,9 +99,9 @@ func (i identity) payload() map[string]interface{} {
 	return map[string]interface{}{"user": i.user, "role": i.role}
 }
 
-// passwordStep checks the captcha and the password. It writes the login log
+// firstStep checks the captcha and the password. It writes the login log
 // for a failure; what to log for a success depends on what happens next.
-func passwordStep(c *gin.Context) (id identity, err error) {
+func firstStep(c *gin.Context) (id identity, err error) {
 	log := api.GetRequestLogger(c)
 	db, err := pkg.GetOrm(c)
 	if err != nil {

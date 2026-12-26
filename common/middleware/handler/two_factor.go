@@ -57,7 +57,7 @@ type LoginChallenge struct {
 // Unlike the captcha, the second step does not depend on application.mode.
 func LoginHandler(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		id, err := passwordStep(c)
+		id, err := firstStep(c)
 		if err != nil {
 			finishLogin(c, mw, id, err)
 			return
