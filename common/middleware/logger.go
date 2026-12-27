@@ -89,9 +89,23 @@ func LoggerToFile() gin.HandlerFunc {
 			log.Fields(map[string]interface{}{})
 		}()
 		if c.Request.Method != "OPTIONS" && config.LoggerConfig.EnabledDB && statusCode != 404 {
+			if unloggedBodies[c.FullPath()] {
+				body, result = "", ""
+			}
 			SetDBOperLog(c, clientIP, statusCode, reqUri, reqMethod, latencyTime, body, result, statusBus)
 		}
 	}
+}
+
+// unloggedBodies are routes whose request and response the operation log must
+// not keep: between them they carry the password, the TOTP secret, the codes
+// and the backup codes. The row itself is still written.
+//
+// The login routes are not listed because LoggerToFile skips them altogether.
+var unloggedBodies = map[string]bool{
+	"/api/v1/user/two-factor/setup":   true,
+	"/api/v1/user/two-factor/enable":  true,
+	"/api/v1/user/two-factor/disable": true,
 }
 
 // operParamLimit caps what is copied out of a request body for the operation

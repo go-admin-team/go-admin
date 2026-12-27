@@ -15,6 +15,7 @@ func init() {
 // 需认证的路由代码
 func registerSysUserRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddleware) {
 	api := apis.SysUser{}
+	twoFactor := apis.SysUserTwoFactor{}
 	r := v1.Group("/sys-user").Use(authMiddleware.MiddlewareFunc()).Use(middleware.AuthCheckRole()).Use(actions.PermissionAction())
 	{
 		r.GET("", api.GetPage)
@@ -31,6 +32,11 @@ func registerSysUserRouter(v1 *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddle
 		user.PUT("/pwd/set", api.UpdatePwd)
 		user.PUT("/pwd/reset", api.ResetPwd)
 		user.PUT("/status", api.UpdateStatus)
+		user.GET("/two-factor", twoFactor.GetStatus)
+		user.POST("/two-factor/setup", twoFactor.Setup)
+		user.POST("/two-factor/enable", twoFactor.Enable)
+		user.POST("/two-factor/disable", twoFactor.Disable)
+		user.PUT("/two-factor/reset", twoFactor.Reset)
 	}
 	v1auth := v1.Group("").Use(authMiddleware.MiddlewareFunc())
 	{

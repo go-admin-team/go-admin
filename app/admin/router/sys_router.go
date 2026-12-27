@@ -68,7 +68,9 @@ func sysCheckRoleRouterInit(r *gin.RouterGroup, authMiddleware *jwt.GinJWTMiddle
 
 	v1 := r.Group("/api/v1")
 	{
-		v1.POST("/login", authMiddleware.LoginHandler)
+		v1.POST("/login", handler.LoginHandler(authMiddleware))
+		v1.POST("/login/enroll", handler.LoginEnroll)
+		v1.POST("/login/verify", handler.LoginVerify(authMiddleware))
 		// GET /api/v1/refresh_token 已移除，原因见 issue #820：
 		// 该接口用业务 token 即可换取新 token，而续期上限 MaxRefresh 依据的
 		// orig_iat 在每次续期时被一并重置，上限永远无法到达 —— token 一旦泄

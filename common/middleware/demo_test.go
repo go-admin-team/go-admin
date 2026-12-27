@@ -36,6 +36,8 @@ func TestDemoRefusesTheWritesThatAreServedOverGET(t *testing.T) {
 		{"a plain read", http.MethodGet, "/api/v1/dept", "/api/v1/dept", true},
 		{"a write, by method", http.MethodPost, "/api/v1/dept", "/api/v1/dept", false},
 		{"login is how a visitor gets in", http.MethodPost, login, login, true},
+		{"so is the second step of one", http.MethodPost, "/api/v1/login/verify", "/api/v1/login/verify", true},
+		{"but not enrolling during one", http.MethodPost, "/api/v1/login/enroll", "/api/v1/login/enroll", false},
 		{"logout", http.MethodPost, "/api/v1/logout", "/api/v1/logout", true},
 		{"preflight", http.MethodOptions, "/api/v1/dept", "/api/v1/dept", true},
 		// A request that matched no route has an empty pattern, and the guard
