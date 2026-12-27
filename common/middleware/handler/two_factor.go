@@ -68,7 +68,12 @@ func LoginHandler(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 			return
 		}
 
-		challenge, err := issueChallenge(c, id.user.UserId)
+		challenge, err := issueChallenge(c, id.user)
+		if errors.Is(err, twofactor.ErrChallenge) {
+			LoginLogToDB(c, "1", "登录失败，密码已变更", id.user.Username)
+			finishLogin(c, mw, identity{}, jwt.ErrFailedAuthentication)
+			return
+		}
 		if err != nil {
 			api.GetRequestLogger(c).Errorf("issue two-factor challenge: %s", err)
 			LoginLogToDB(c, "1", "密码验证通过，两步验证发起失败", id.user.Username)
@@ -85,7 +90,7 @@ func LoginHandler(mw *jwt.GinJWTMiddleware) gin.HandlerFunc {
 	}
 }
 
-func issueChallenge(c *gin.Context, userID int) (string, error) {
+func issueChallenge(c *gin.Context, user SysUser) (string, error) {
 	db, err := pkg.GetOrm(c)
 	if err != nil {
 		return "", err
@@ -94,7 +99,7 @@ func issueChallenge(c *gin.Context, userID int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return store.Issue(userID, twofactor.PurposeLogin)
+	return store.Issue(user.UserId, user.Password, twofactor.PurposeLogin)
 }
 
 // LoginEnrollReq 登录过程中绑定验证器

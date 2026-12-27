@@ -12,6 +12,7 @@ import (
 
 	"go-admin/common/actions"
 	cDto "go-admin/common/dto"
+	"go-admin/common/twofactor"
 )
 
 type SysUser struct {
@@ -200,7 +201,8 @@ func (e *SysUser) UpdateStatus(c *dto.UpdateSysUserStatusReq, p *actions.DataPer
 func (e *SysUser) ResetPwd(c *dto.ResetSysUserPwdReq, p *actions.DataPermission) error {
 	var err error
 	var model models.SysUser
-	db := e.Orm.Scopes(
+	orm := twofactor.Primary(e.Orm)
+	db := orm.Scopes(
 		actions.Permission(model.TableName(), p),
 	).First(&model, c.GetId())
 	if err = db.Error; err != nil {
@@ -211,7 +213,12 @@ func (e *SysUser) ResetPwd(c *dto.ResetSysUserPwdReq, p *actions.DataPermission)
 		return errors.New("无权更新该数据")
 	}
 	c.Generate(&model)
-	err = e.Orm.Omit("username", "nick_name", "phone", "role_id", "avatar", "sex").Save(&model).Error
+	err = orm.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit("username", "nick_name", "phone", "role_id", "avatar", "sex").Save(&model).Error; err != nil {
+			return err
+		}
+		return twofactor.EndChallenges(tx, model.UserId)
+	})
 	if err != nil {
 		e.Log.Errorf("At Service ResetSysUserPwd error: %s", err)
 		return err
@@ -246,8 +253,9 @@ func (e *SysUser) UpdatePwd(id int, oldPassword, newPassword string, p *actions.
 		return nil
 	}
 	c := &models.SysUser{}
+	orm := twofactor.Primary(e.Orm)
 
-	err = e.Orm.Model(c).
+	err = orm.Model(c).
 		Scopes(
 			actions.Permission(c.TableName(), p),
 		).Select("UserId", "Password", "Salt").
@@ -271,14 +279,22 @@ func (e *SysUser) UpdatePwd(id int, oldPassword, newPassword string, p *actions.
 		return err
 	}
 	c.Password = newPassword
-	db := e.Orm.Model(c).Where("user_id = ?", id).
-		Select("Password", "Salt").
-		Updates(c)
-	if err = db.Error; err != nil {
+	var updated int64
+	err = orm.Transaction(func(tx *gorm.DB) error {
+		db := tx.Model(c).Where("user_id = ?", id).
+			Select("Password", "Salt").
+			Updates(c)
+		if db.Error != nil {
+			return db.Error
+		}
+		updated = db.RowsAffected
+		return twofactor.EndChallenges(tx, id)
+	})
+	if err != nil {
 		e.Log.Errorf("db error: %s", err)
 		return err
 	}
-	if db.RowsAffected == 0 {
+	if updated == 0 {
 		err = errors.New("set password error")
 		log.Warnf("db update error")
 		return err

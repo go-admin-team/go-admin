@@ -7,6 +7,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,8 @@ import (
 
 	"go-admin/app/admin/models"
 	"go-admin/app/admin/service"
+	"go-admin/app/admin/service/dto"
+	"go-admin/common/actions"
 	"go-admin/common/twofactor"
 )
 
@@ -212,13 +215,67 @@ func TestAnExpiredEnrolmentHasToStartAgain(t *testing.T) {
 	}
 }
 
+// Both ways to set a password end what was started with the old one, for good:
+// the old hash is put back afterwards, as restoring the row would.
+func TestSettingAPasswordEndsChallenges(t *testing.T) {
+	for name, set := range map[string]func(users *service.SysUser, id int, old, new string) error{
+		"by an administrator": func(users *service.SysUser, id int, _, new string) error {
+			return users.ResetPwd(&dto.ResetSysUserPwdReq{UserId: id, Password: new}, &actions.DataPermission{})
+		},
+		"by the user": func(users *service.SysUser, id int, old, new string) error {
+			return users.UpdatePwd(id, old, new, &actions.DataPermission{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, alice := setupTwoFactorDB(t)
+			withStaleReplica(t, db)
+			users := service.SysUser{}
+			users.Orm = db
+			users.Log = logger.NewHelper(logger.DefaultLogger)
+			store, err := twofactor.NewStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := store.Issue(alice.UserId, alice.Password, twofactor.PurposeLogin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Find(token, twofactor.PurposeLogin); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := set(&users, alice.UserId, twoFactorPassword, "second password"); err != nil {
+				t.Fatal(err)
+			}
+			err = db.Model(&twofactor.Account{}).Where("user_id = ?", alice.UserId).Update("password", alice.Password).Error
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Find(token, twofactor.PurposeLogin); !errors.Is(err, twofactor.ErrChallenge) {
+				t.Errorf("gave %v", err)
+			}
+
+			// The replica has only ever seen the first password.
+			if err := set(&users, alice.UserId, twoFactorPassword, "third password"); err != nil {
+				t.Fatal(err)
+			}
+			if err := users.UpdatePwd(alice.UserId, twoFactorPassword, "fourth password", &actions.DataPermission{}); err == nil {
+				t.Error("the first password still changes it")
+			}
+			if err := users.UpdatePwd(alice.UserId, "third password", "fourth password", &actions.DataPermission{}); err != nil {
+				t.Errorf("the current password does not: %v", err)
+			}
+		})
+	}
+}
+
 func TestResetTwoFactor(t *testing.T) {
 	db, alice := setupTwoFactorDB(t)
 	store, err := twofactor.NewStore(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := store.Issue(alice.UserId, twofactor.PurposeSetup)
+	token, err := store.Issue(alice.UserId, alice.Password, twofactor.PurposeSetup)
 	if err != nil {
 		t.Fatal(err)
 	}

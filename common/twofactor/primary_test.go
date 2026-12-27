@@ -106,11 +106,18 @@ func TestAStaleReplicaDecidesNothing(t *testing.T) {
 	// The replica still has the account without a second factor and with the old
 	// password, which is what these two would be compared with.
 	token, _ := issue(t, s, PurposeLogin)
+	_, old, err := stampOf(s.db, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := row(db, userID).Update("password", "another hash").Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Find(token, PurposeLogin); !errors.Is(err, ErrChallenge) {
 		t.Errorf("after a new password: %v", err)
+	}
+	if _, err := s.Issue(userID, old, PurposeLogin); !errors.Is(err, ErrChallenge) {
+		t.Errorf("a challenge for the old password: %v", err)
 	}
 
 	*now = now.Add(lockout)

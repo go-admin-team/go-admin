@@ -180,7 +180,11 @@ func logInOn(t *testing.T, db *gorm.DB, userID int) {
 		}
 		return ch
 	}
-	token, err := store.Issue(userID, twofactor.PurposeSetup)
+	var hash string
+	if err := db.Table("sys_user").Where("user_id = ?", userID).Pluck("password", &hash).Error; err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.Issue(userID, hash, twofactor.PurposeSetup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +197,7 @@ func logInOn(t *testing.T, db *gorm.DB, userID int) {
 		t.Fatal(err)
 	}
 
-	if token, err = store.Issue(userID, twofactor.PurposeLogin); err != nil {
+	if token, err = store.Issue(userID, hash, twofactor.PurposeLogin); err != nil {
 		t.Fatal(err)
 	}
 	ch := find(token, twofactor.PurposeLogin)
@@ -216,6 +220,54 @@ func logInOn(t *testing.T, db *gorm.DB, userID int) {
 	}
 	if left, err := store.BackupCodesLeft(userID); err != nil || left != int64(len(backupCodes)-1) {
 		t.Errorf("%d backup codes left: %v", left, err)
+	}
+	changePasswordDuringLogins(t, db, store, userID, backupCodes[len(errs):])
+}
+
+// A new password against one login that is getting its challenge and one that is
+// spending it. Whichever order the database puts them in, neither leaves a
+// challenge behind, and none of them is turned away over a deadlock.
+func changePasswordDuringLogins(t *testing.T, db *gorm.DB, store *twofactor.Store, userID int, codes []string) {
+	t.Helper()
+	account := func(tx *gorm.DB) *gorm.DB { return tx.Table("sys_user").Where("user_id = ?", userID) }
+	for _, code := range codes {
+		err := account(db).Updates(map[string]interface{}{"password": "before", "two_factor_fails": 0}).Error
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := store.Issue(userID, "before", twofactor.PurposeLogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := store.Find(token, twofactor.PurposeLogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var issue, redeem, change error
+		wg.Go(func() { _, issue = store.Issue(userID, "before", twofactor.PurposeLogin) })
+		wg.Go(func() { _, redeem = store.Redeem(ch, code) })
+		wg.Go(func() {
+			change = db.Transaction(func(tx *gorm.DB) error {
+				if err := account(tx).Update("password", "after").Error; err != nil {
+					return err
+				}
+				return twofactor.EndChallenges(tx, userID)
+			})
+		})
+		wg.Wait()
+		if change != nil {
+			t.Errorf("the change: %v", change)
+		}
+		for name, err := range map[string]error{"issue": issue, "redeem": redeem} {
+			if err != nil && !errors.Is(err, twofactor.ErrChallenge) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		var left int64
+		if err := db.Model(&twofactor.Challenge{}).Where("user_id = ?", userID).Count(&left).Error; err != nil || left != 0 {
+			t.Errorf("%d challenges outlived the password, %v", left, err)
+		}
 	}
 }
 

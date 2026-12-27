@@ -179,6 +179,9 @@ func (s *Store) Enable(ch Challenge, code string) (backupCodes []string, err err
 		if res.RowsAffected == 0 {
 			return ErrAlreadyEnabled
 		}
+		if err := EndChallenges(tx, ch.UserID); err != nil {
+			return err
+		}
 		if err := tx.Where("user_id = ?", ch.UserID).Delete(&BackupCode{}).Error; err != nil {
 			return err
 		}
@@ -362,6 +365,9 @@ func (s *Store) Disable(userID int) error {
 		}
 		if res.RowsAffected == 0 {
 			return ErrNotEnabled
+		}
+		if err := EndChallenges(tx, userID); err != nil {
+			return err
 		}
 		return tx.Where("user_id = ?", userID).Delete(&BackupCode{}).Error
 	})

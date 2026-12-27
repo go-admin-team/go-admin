@@ -89,7 +89,11 @@ func wrongCode(t *testing.T, secret string, at time.Time) string {
 // issue is a challenge as the next request finds it.
 func issue(t *testing.T, s *Store, purpose Purpose) (token string, ch Challenge) {
 	t.Helper()
-	token, err := s.Issue(userID, purpose)
+	_, hash, err := stampOf(s.db, userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err = s.Issue(userID, hash, purpose)
 	if err != nil {
 		t.Fatal(err)
 	}

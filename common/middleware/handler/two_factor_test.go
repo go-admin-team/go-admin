@@ -194,6 +194,16 @@ func (s *loginServer) admits(token string) bool {
 	return w.Body.String() == "in"
 }
 
+// bcryptHash is what the user's password is stored as.
+func (s *loginServer) bcryptHash(userID int) (hash string) {
+	s.t.Helper()
+	err := twofactor.Primary(s.db).Table("sys_user").Where("user_id = ?", userID).Pluck("password", &hash).Error
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return hash
+}
+
 // enrolled gives the user a second factor and leaves the current code unspent.
 func (s *loginServer) enrolled(userID int) (secret string, backupCodes []string) {
 	s.t.Helper()
@@ -201,7 +211,7 @@ func (s *loginServer) enrolled(userID int) (secret string, backupCodes []string)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	token, err := store.Issue(userID, twofactor.PurposeSetup)
+	token, err := store.Issue(userID, s.bcryptHash(userID), twofactor.PurposeSetup)
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -433,6 +443,32 @@ func TestLoginDoesNotAskAReplica(t *testing.T) {
 	}
 	if a := s.verify(a.Data.Challenge, backup[0]); a.Code != http.StatusGone || a.Token != "" {
 		t.Errorf("a disabled account was answered %+v", a)
+	}
+}
+
+func TestPasswordChangedWhileItIsCheckedGivesNoChallenge(t *testing.T) {
+	s := newLoginServer(t)
+	s.enrolled(1)
+	// The role is read after the password was compared and before the challenge
+	// is issued.
+	var once sync.Once
+	err := s.db.Callback().Query().After("gorm:query").Register("test:change-password", func(tx *gorm.DB) {
+		if tx.Statement.Table != "sys_role" {
+			return
+		}
+		once.Do(func() {
+			db := tx.Session(&gorm.Session{NewDB: true})
+			if err := db.Table("sys_user").Where("user_id = 1").Update("password", "another hash").Error; err != nil {
+				t.Error(err)
+			}
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := s.password("/login", "alice", password)
+	if wrong := s.password("/login", "alice", "wrong"); a.Code == 200 || a.Data.Challenge != "" || a.Msg != wrong.Msg {
+		t.Errorf("answered %+v, and a wrong password %+v", a, wrong)
 	}
 }
 

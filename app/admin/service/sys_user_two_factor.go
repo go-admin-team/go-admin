@@ -84,7 +84,7 @@ func (e *SysUserTwoFactor) Setup(userId int, c *dto.TwoFactorSetupReq, resp *dto
 	if user.TwoFactorEnabled {
 		return e.fail(twofactor.ErrAlreadyEnabled)
 	}
-	if resp.Challenge, err = store.Issue(userId, twofactor.PurposeSetup); err != nil {
+	if resp.Challenge, err = store.Issue(userId, user.Password, twofactor.PurposeSetup); err != nil {
 		return e.fail(err)
 	}
 	ch, err := store.Find(resp.Challenge, twofactor.PurposeSetup)
