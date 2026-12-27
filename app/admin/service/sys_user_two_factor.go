@@ -48,12 +48,13 @@ func (e *SysUserTwoFactor) GetStatus(userId int, resp *dto.TwoFactorStatusResp) 
 	if err != nil {
 		return e.fail(err)
 	}
+	db := twofactor.Primary(e.Orm)
 	var user models.SysUser
-	if err = e.Orm.First(&user, userId).Error; err != nil {
+	if err = db.First(&user, userId).Error; err != nil {
 		return e.fail(err)
 	}
 	var role models.SysRole
-	if err = e.Orm.First(&role, user.RoleId).Error; err != nil {
+	if err = db.First(&role, user.RoleId).Error; err != nil {
 		return e.fail(err)
 	}
 	resp.Enabled = user.TwoFactorEnabled
@@ -74,7 +75,7 @@ func (e *SysUserTwoFactor) Setup(userId int, c *dto.TwoFactorSetupReq, resp *dto
 		return e.fail(err)
 	}
 	var user models.SysUser
-	if err = e.Orm.First(&user, userId).Error; err != nil {
+	if err = twofactor.Primary(e.Orm).First(&user, userId).Error; err != nil {
 		return e.fail(err)
 	}
 	if ok, err := pkg.CompareHashAndPassword(user.Password, c.Password); err != nil || !ok {
@@ -140,7 +141,7 @@ func (e *SysUserTwoFactor) Disable(userId int, c *dto.TwoFactorCodeReq) error {
 // Reset 管理员解除用户的两步验证，返回该用户的用户名
 func (e *SysUserTwoFactor) Reset(c *dto.ResetSysUserTwoFactorReq, p *actions.DataPermission) (string, error) {
 	var user models.SysUser
-	err := e.Orm.Scopes(
+	err := twofactor.Primary(e.Orm).Scopes(
 		actions.Permission(user.TableName(), p),
 	).First(&user, c.UserId).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {

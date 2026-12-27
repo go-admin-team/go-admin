@@ -15,6 +15,7 @@ import (
 	"github.com/go-admin-team/go-admin-core/v2/sdk/pkg"
 	"github.com/mssola/user_agent"
 	"go-admin/common/global"
+	"go-admin/common/twofactor"
 )
 
 func PayloadFunc(data interface{}) jwt.MapClaims {
@@ -121,7 +122,7 @@ func firstStep(c *gin.Context) (id identity, err error) {
 			return id, jwt.ErrInvalidVerificationode
 		}
 	}
-	id.user, id.role, err = loginVals.GetUser(db)
+	id.user, id.role, err = loginVals.GetUser(twofactor.Primary(db))
 	if err != nil {
 		LoginLogToDB(c, "1", "登录失败", "")
 		log.Warnf("%s login failed!", loginVals.Username)

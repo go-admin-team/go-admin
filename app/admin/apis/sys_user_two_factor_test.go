@@ -8,17 +8,21 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	jwt "github.com/go-admin-team/go-admin-core/v2/jwtauth"
 	"github.com/go-admin-team/go-admin-core/v2/logger"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/config"
 	"github.com/go-admin-team/go-admin-core/v2/sdk/pkg"
 	"gorm.io/gorm"
+	"gorm.io/plugin/dbresolver"
 
 	"go-admin/app/admin/models"
 	"go-admin/app/admin/service"
@@ -52,6 +56,28 @@ func setupTwoFactorDB(t *testing.T) (*gorm.DB, models.SysUser) {
 		t.Fatal(err)
 	}
 	return db, alice
+}
+
+// withStaleReplica puts a read replica behind db, as settings.yml's registers do. It
+// has what db has now and receives nothing after it.
+func withStaleReplica(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "replica.db")
+	if err := db.Exec("VACUUM INTO ?", file).Error; err != nil {
+		t.Fatal(err)
+	}
+	resolver := dbresolver.Register(dbresolver.Config{Replicas: []gorm.Dialector{sqlite.Open(file)}})
+	if err := db.Use(resolver); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = resolver.Call(func(pool gorm.ConnPool) error {
+			if conn, ok := pool.(io.Closer); ok {
+				_ = conn.Close()
+			}
+			return nil
+		})
+	})
 }
 
 type twoFactorAnswer struct {
@@ -99,7 +125,15 @@ func phoneCode(t *testing.T, secret string, offset int64) string {
 }
 
 func TestTwoFactorFromTheProfilePage(t *testing.T) {
+	t.Run("one database", func(t *testing.T) { twoFactorFromTheProfilePage(t, false) })
+	t.Run("stale replica", func(t *testing.T) { twoFactorFromTheProfilePage(t, true) })
+}
+
+func twoFactorFromTheProfilePage(t *testing.T, replica bool) {
 	db, alice := setupTwoFactorDB(t)
+	if replica {
+		withStaleReplica(t, db)
+	}
 	api := SysUserTwoFactor{}
 	status := func() (s struct {
 		Enabled         bool

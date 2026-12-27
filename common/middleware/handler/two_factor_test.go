@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
+	"gorm.io/plugin/dbresolver"
 
 	"go-admin/common/middleware"
 	"go-admin/common/middleware/handler"
@@ -117,6 +119,28 @@ func newLoginDB(t *testing.T) *gorm.DB {
 	}
 
 	return db
+}
+
+// withStaleReplica puts a read replica behind db, as settings.yml's registers do. It
+// has what db has now and receives nothing after it.
+func withStaleReplica(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "replica.db")
+	if err := db.Exec("VACUUM INTO ?", file).Error; err != nil {
+		t.Fatal(err)
+	}
+	resolver := dbresolver.Register(dbresolver.Config{Replicas: []gorm.Dialector{sqlite.Open(file)}})
+	if err := db.Use(resolver); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = resolver.Call(func(pool gorm.ConnPool) error {
+			if conn, ok := pool.(io.Closer); ok {
+				_ = conn.Close()
+			}
+			return nil
+		})
+	})
 }
 
 type answer struct {
@@ -359,6 +383,56 @@ func TestPasswordChangedBetweenTheStepsDoesNotGetIn(t *testing.T) {
 	}
 	if a := s.verify(challenge, totp(t, secret, 0)); a.Code != http.StatusGone || a.Token != "" {
 		t.Errorf("answered %+v", a)
+	}
+}
+
+// The replica still has the old password, the enabled account and no second
+// factor for the whole of this.
+func TestLoginDoesNotAskAReplica(t *testing.T) {
+	s := newLoginServer(t)
+	withStaleReplica(t, s.db)
+	const changed = "changed password"
+	hash, err := bcrypt.GenerateFromPassword([]byte(changed), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Table("sys_user").Where("user_id in ?", []int{1, 2}).Update("password", string(hash)).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/login", "/old-login"} {
+		if a := s.password(path, "alice", password); a.Code == 200 || a.Token != "" {
+			t.Errorf("%s took the old password: %+v", path, a)
+		}
+		if a := s.password(path, "alice", changed); !s.admits(a.Token) {
+			t.Errorf("%s refused the new password: %+v", path, a)
+		}
+	}
+
+	// bob's role requires a second factor and bob has none yet.
+	challenge := s.password("/login", "bob", changed).Data.Challenge
+	secret := s.post("/login/enroll", map[string]string{"challenge": challenge}).Data.Secret
+	if a := s.verify(challenge, totp(t, secret, -1)); len(a.BackupCodes) != 10 || !s.admits(a.Token) {
+		t.Fatalf("enrolling answered %+v", a)
+	}
+	a := s.password("/login", "bob", changed)
+	if a.Data.SetupRequired || a.Data.Challenge == "" {
+		t.Fatalf("the next login answered %+v", a)
+	}
+	if a := s.verify(a.Data.Challenge, totp(t, secret, 0)); !s.admits(a.Token) {
+		t.Errorf("the second step answered %+v", a)
+	}
+
+	// alice switches it on, and it counts from the next login.
+	_, backup := s.enrolled(1)
+	a = s.password("/login", "alice", changed)
+	if a.Token != "" || a.Data.Challenge == "" {
+		t.Fatalf("a login skipped the second step: %+v", a)
+	}
+	if err := s.db.Table("sys_user").Where("user_id = 1").Update("status", "1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if a := s.verify(a.Data.Challenge, backup[0]); a.Code != http.StatusGone || a.Token != "" {
+		t.Errorf("a disabled account was answered %+v", a)
 	}
 }
 

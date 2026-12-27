@@ -233,7 +233,7 @@ func openSecondStep(c *gin.Context, challenge string) (s secondStep, ok bool) {
 	}
 	// Disabled or deleted since the password was entered: say no more than an
 	// expired challenge would.
-	s.id, err = identityByID(db, s.challenge.UserID)
+	s.id, err = identityByID(twofactor.Primary(db), s.challenge.UserID)
 	if err != nil {
 		LoginLogToDB(c, "1", "两步验证失败，账号不可用", s.id.user.Username)
 		response.Error(c, http.StatusGone, twofactor.ErrChallenge, "")

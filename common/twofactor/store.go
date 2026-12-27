@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+	"gorm.io/plugin/dbresolver"
 )
 
 const (
@@ -96,13 +97,23 @@ type Store struct {
 	now func() time.Time
 }
 
+// Primary is db with its reads kept on the connection that takes the writes.
+//
+// With registers configured, dbresolver sends every query outside a transaction
+// to a replica, and a replica may be behind: it can still have the old password,
+// or not have the challenge that was issued a moment ago. Whatever decides about
+// a login reads through this. Without registers it changes nothing.
+func Primary(db *gorm.DB) *gorm.DB {
+	return db.Clauses(dbresolver.Write).Session(&gorm.Session{})
+}
+
 // NewStore fails only when there is no key to encrypt secrets with.
 func NewStore(db *gorm.DB) (*Store, error) {
 	key, err := encryptionKey()
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, key: key, now: time.Now}, nil
+	return &Store{db: Primary(db), key: key, now: time.Now}, nil
 }
 
 // row starts a query on one live account.
