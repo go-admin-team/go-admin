@@ -2,6 +2,7 @@ package handler
 
 import (
 	"go-admin/common"
+	"go-admin/common/tenant"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -17,11 +18,15 @@ import (
 	"go-admin/common/global"
 )
 
+const tenantClaim = "tenant"
+const invalidSessionKey = "go-admin.invalidTenantSession"
+
 func PayloadFunc(data interface{}) jwt.MapClaims {
 	if v, ok := data.(map[string]interface{}); ok {
 		u, _ := v["user"].(SysUser)
 		r, _ := v["role"].(SysRole)
 		return jwt.MapClaims{
+			tenantClaim:      v[tenantClaim],
 			jwt.IdentityKey:  u.UserId,
 			jwt.RoleIdKey:    r.RoleId,
 			jwt.RoleKey:      r.RoleKey,
@@ -65,6 +70,10 @@ func IdentityHandler(c *gin.Context) interface{} {
 // @Router /api/v1/login [post]
 func Authenticator(c *gin.Context) (interface{}, error) {
 	log := api.GetRequestLogger(c)
+	key, valid := tenant.Get(c)
+	if !valid {
+		return nil, jwt.ErrFailedAuthentication
+	}
 	db, err := pkg.GetOrm(c)
 	if err != nil {
 		log.Errorf("get db error, %s", err.Error())
@@ -100,7 +109,7 @@ func Authenticator(c *gin.Context) (interface{}, error) {
 	if e == nil {
 		username = loginVals.Username
 
-		return map[string]interface{}{"user": sysUser, "role": role}, nil
+		return map[string]interface{}{"user": sysUser, "role": role, tenantClaim: key}, nil
 	} else {
 		msg = "登录失败"
 		status = "1"
@@ -162,34 +171,29 @@ func LogOut(c *gin.Context) {
 
 }
 
-// Authorizator decides whether a parsed identity may proceed. It authorizes
-// every identity IdentityHandler was able to build, which is what it has always
-// done.
-//
-// It used to also assert data["user"] and data["role"] into app/admin/models
-// types and copy five fields onto the context. Those two keys are not in the
-// map: IdentityHandler builds it from the token claims and puts in
-// IdentityKey / UserName / RoleKey / UserId / RoleIds / DataScope. Both
-// assertions therefore failed on every request, and because the ok result was
-// discarded, the five c.Set calls stored zero values and the function returned
-// true regardless.
-//
-// Nothing in this repository or in go-admin-core reads role / roleIds /
-// userId / userName / dataScope off the context - the open-source data
-// permission path reads the JWT claims through
-// common/actions.Permission -> user.GetUserIdStr(c). Dropping the block
-// therefore removes five zero values nobody read, and with them the last
-// import of app/admin from a contract package.
-//
-// Anything maintaining its own copy of this file must check its own consumers
-// before taking this change: a codebase that does read those keys off the
-// context needs Authorizator to keep setting them.
+// Authorizator accepts only identities issued for the server-resolved tenant.
+// Tokens without the tenant binding require a fresh login after upgrading.
 func Authorizator(data interface{}, c *gin.Context) bool {
-	_, ok := data.(map[string]interface{})
-	return ok
+	if _, ok := data.(map[string]interface{}); !ok {
+		return false
+	}
+	key, ok := tenant.Get(c)
+	claim, valid := jwt.ExtractClaims(c)[tenantClaim].(string)
+	if !ok || !valid || key != claim {
+		c.Set(invalidSessionKey, true)
+		return false
+	}
+	return true
 }
 
 func Unauthorized(c *gin.Context, code int, message string) {
+	// The authentication library reports authorization callback failures as 403.
+	// An obsolete session needs the existing re-login response contract instead;
+	// other authorization failures retain their original status and message.
+	if code == http.StatusForbidden && c.GetBool(invalidSessionKey) {
+		code = http.StatusUnauthorized
+		message = "Session expired. Please sign in again."
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": code,
 		"msg":  message,
