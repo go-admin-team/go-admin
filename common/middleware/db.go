@@ -2,10 +2,18 @@ package middleware
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/go-admin-team/go-admin-core/v2/sdk"
+	"net/http"
+
+	"go-admin/common/tenant"
 )
 
 func WithContextDb(c *gin.Context) {
-	c.Set("db", sdk.Runtime.GetDbByTenant(c.Request.Host).WithContext(c.Request.Context()))
+	key, db, ok := tenant.Resolve(c.Request.Host)
+	if !ok {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"code": http.StatusBadRequest, "msg": "Tenant unavailable"})
+		return
+	}
+	tenant.Set(c, key)
+	c.Set("db", db.WithContext(c.Request.Context()))
 	c.Next()
 }
